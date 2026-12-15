@@ -326,6 +326,8 @@ class _DesktopTabState extends State<DesktopTab>
       tabType == DesktopTabType.cm ||
       tabType == DesktopTabType.install;
 
+  Timer? _maximizeSyncTimer;
+
   _DesktopTabState() : super();
 
   static RxString tablabelGetter(String peerId) {
@@ -365,6 +367,7 @@ class _DesktopTabState extends State<DesktopTab>
     DesktopMultiWindow.removeListener(this);
     windowManager.removeListener(this);
     _macOSCheckRestoreTimer?.cancel();
+    _maximizeSyncTimer?.cancel();
     super.dispose();
   }
 
@@ -374,9 +377,26 @@ class _DesktopTabState extends State<DesktopTab>
     setState(() {});
   }
 
+  void _scheduleMaximizeSync() {
+    if (isMainWindow || kWindowId == null) return;
+    _maximizeSyncTimer?.cancel();
+    _maximizeSyncTimer = Timer(const Duration(milliseconds: 150), () {
+      if (!mounted || stateGlobal.fullscreen.isTrue) return;
+      WindowController.fromWindowId(kWindowId!).isMaximized().then((maximized) {
+        if (mounted &&
+            stateGlobal.fullscreen.isFalse &&
+            stateGlobal.isMaximized.value != maximized) {
+          stateGlobal.setMaximized(maximized);
+        }
+      });
+    });
+  }
+
   @override
   void onWindowFocus() {
     stateGlobal.isFocused.value = true;
+    stateGlobal.setMinimized(false);
+    _scheduleMaximizeSync();
   }
 
   @override
@@ -392,6 +412,13 @@ class _DesktopTabState extends State<DesktopTab>
       stateGlobal.setMaximized(false);
     }
     super.onWindowMinimize();
+  }
+
+  @override
+  void onWindowRestore() {
+    stateGlobal.setMinimized(false);
+    _scheduleMaximizeSync();
+    super.onWindowRestore();
   }
 
   @override
@@ -437,6 +464,7 @@ class _DesktopTabState extends State<DesktopTab>
   @override
   void onWindowResized() {
     _saveFrame();
+    _scheduleMaximizeSync();
     super.onWindowResized();
   }
 

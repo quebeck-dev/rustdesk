@@ -218,9 +218,11 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
             context,
             Obx(() => Container(
                   decoration: BoxDecoration(
-                    border: Border.all(
-                        color: MyTheme.color(context).border!,
-                        width: stateGlobal.windowBorderWidth.value),
+                    border: stateGlobal.windowBorderWidth.value > 0
+                        ? Border.all(
+                            color: MyTheme.color(context).border!,
+                            width: stateGlobal.windowBorderWidth.value)
+                        : null,
                   ),
                   child: child,
                 )));

@@ -62,6 +62,11 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
     final screenRect = parseParamScreenRect(params);
     _isScreenRectSet = screenRect != null;
     _display = display as int?;
+    if (!_isScreenRectSet &&
+        !kUseCompatibleUiMode &&
+        mainGetLocalBoolOptionSync(kOptionHideTitleBarAndMaximizeOnConnect)) {
+      stateGlobal.setTabBarHidden(true, allowAutoMaximize: false);
+    }
     tryMoveToScreenAndSetFullscreen(screenRect);
     if (peerId != null) {
       ConnectionTypeState.init(peerId!);
@@ -223,9 +228,11 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
             context,
             Obx(() => Container(
                   decoration: BoxDecoration(
-                    border: Border.all(
-                        color: MyTheme.color(context).border!,
-                        width: stateGlobal.windowBorderWidth.value),
+                    border: stateGlobal.windowBorderWidth.value > 0
+                        ? Border.all(
+                            color: MyTheme.color(context).border!,
+                            width: stateGlobal.windowBorderWidth.value)
+                        : null,
                   ),
                   child: child,
                 )));
@@ -267,6 +274,20 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         },
         padding: padding,
       ),
+      if (!kUseCompatibleUiMode && stateGlobal.fullscreen.isFalse)
+        MenuEntryButton<String>(
+          childBuilder: (TextStyle? style) => Obx(() => Text(
+                translate(stateGlobal.showTabBar.isTrue
+                    ? 'Hide title bar'
+                    : 'Show title bar'),
+                style: style,
+              )),
+          proc: () {
+            stateGlobal.toggleTabBar();
+            cancelFunc();
+          },
+          padding: padding,
+        ),
     ]);
 
     if (tabController.state.value.tabs.length > 1) {
@@ -441,6 +462,13 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
         if (stateGlobal.fullscreen.isTrue) {
           await WindowController.fromWindowId(windowId()).setFullscreen(false);
           stateGlobal.setFullscreen(false, procWnd: false);
+        }
+        if (prePeerCount == 0 &&
+            screenRect == null &&
+            !kUseCompatibleUiMode &&
+            mainGetLocalBoolOptionSync(
+                kOptionHideTitleBarAndMaximizeOnConnect)) {
+          stateGlobal.setTabBarHidden(true, allowAutoMaximize: false);
         }
         await setNewConnectWindowFrame(windowId(), id!, prePeerCount,
             WindowType.RemoteDesktop, display, screenRect);

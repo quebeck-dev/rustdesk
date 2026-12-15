@@ -10,6 +10,7 @@ import '../../consts.dart';
 import '../../desktop/widgets/tabbar_widget.dart';
 import '../../models/chat_model.dart';
 import '../../models/model.dart';
+import '../../models/state_model.dart';
 import 'chat_page.dart';
 
 class DraggableChatWindow extends StatelessWidget {
@@ -289,7 +290,7 @@ class DraggableKeyPosition {
     if (x + w > size.width) {
       x = size.width - w;
     }
-    final tabBarHeight = isDesktop ? kDesktopRemoteTabBarHeight : 0;
+    final tabBarHeight = isDesktop ? stateGlobal.tabBarHeight : 0;
     if (y + h > (size.height - tabBarHeight)) {
       y = size.height - tabBarHeight - h;
     }

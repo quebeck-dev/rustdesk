@@ -30,6 +30,7 @@ pub mod action_id {
     pub const SWITCH_SIDES: &str         = "switch_sides";
     pub const CLOSE_TAB: &str            = "close_tab";
     pub const TOGGLE_TOOLBAR: &str       = "toggle_toolbar";
+    pub const TOGGLE_TITLE_BAR: &str     = "toggle_title_bar";
     pub const RESTART_REMOTE: &str       = "restart_remote";
     pub const RESET_CANVAS: &str         = "reset_canvas";
     pub const TOGGLE_MUTE: &str          = "toggle_mute";
@@ -287,7 +288,7 @@ fn action_available_on_platform(action: &str, platform: &str, is_wayland: bool) 
         action_id::TOGGLE_RELATIVE_MOUSE_MODE => !mobile && !is_wayland,
         action_id::TOGGLE_FULLSCREEN | action_id::SCREENSHOT | action_id::SWITCH_TAB_NEXT
         | action_id::SWITCH_TAB_PREV | action_id::CLOSE_TAB | action_id::SWITCH_SIDES
-        | action_id::TOGGLE_TOOLBAR | action_id::PIN_TOOLBAR | action_id::SWITCH_DISPLAY_ALL
+        | action_id::TOGGLE_TOOLBAR | action_id::TOGGLE_TITLE_BAR | action_id::PIN_TOOLBAR | action_id::SWITCH_DISPLAY_ALL
         | action_id::TOGGLE_ENABLE_FILE_COPY_PASTE | action_id::KEYBOARD_MODE_MAP
         | action_id::KEYBOARD_MODE_TRANSLATE | action_id::KEYBOARD_MODE_LEGACY
         | action_id::TOGGLE_SHOW_MY_CURSOR | action_id::TOGGLE_ZOOM_CURSOR => !mobile,

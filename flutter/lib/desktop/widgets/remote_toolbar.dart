@@ -1551,7 +1551,9 @@ class ScreenAdjustor {
             : 0.0;
         final windowEdge = kWindowBorderWidth + resizePadding;
         horizontalEdges = windowEdge * 2;
-        verticalEdges = kDesktopRemoteTabBarHeight + windowEdge * 2;
+        verticalEdges = stateGlobal.tabBarHiddenByUser
+            ? kWindowBorderWidth * 2 + resizePadding
+            : kDesktopRemoteTabBarHeight + windowEdge * 2;
       } else {
         horizontalEdges = CanvasModel.leftToEdge + CanvasModel.rightToEdge;
         verticalEdges = CanvasModel.topToEdge + CanvasModel.bottomToEdge;
@@ -1784,6 +1786,15 @@ class _DisplayMenuState extends State<_DisplayMenu> {
         if (ffi.connType == ConnType.defaultConn) cursorToggles(),
         Divider(),
         toggles(),
+        if (!isWebDesktop &&
+            !kUseCompatibleUiMode &&
+            stateGlobal.fullscreen.isFalse)
+          Obx(() => CkbMenuButton(
+                value: stateGlobal.showTabBar.value,
+                onChanged: (_) => stateGlobal.toggleTabBar(),
+                child: Text(translate('Show title bar')),
+                ffi: ffi,
+              )),
       ];
       // privacy mode
       final privacyModeState = PrivacyModeState.find(id);
@@ -3610,6 +3621,24 @@ class _DraggableShowHideState extends State<_DraggableShowHide> {
                 ),
               ),
             )),
+        if (!kUseCompatibleUiMode && !isWebDesktop)
+          Obx(() => Offstage(
+                offstage: isFullscreen.isTrue,
+                child: buttonWrapper(
+                  stateGlobal.toggleTabBar,
+                  Tooltip(
+                    message: translate(stateGlobal.showTabBar.isTrue
+                        ? 'Hide title bar'
+                        : 'Show title bar'),
+                    child: Icon(
+                      stateGlobal.showTabBar.isTrue
+                          ? Icons.web_asset_off
+                          : Icons.web_asset,
+                      size: iconSize,
+                    ),
+                  ),
+                ),
+              )),
         if (!isMacOS && !isWebDesktop)
           Obx(() => Offstage(
                 offstage: isFullscreen.isFalse,

@@ -2057,6 +2057,13 @@ Future<bool> restoreWindowPosition(WindowType type,
   }
   pos ??= bind.getLocalFlutterOption(k: windowFramePrefix + type.name);
 
+  final autoHideAndMaximize = !kUseCompatibleUiMode &&
+      type == WindowType.RemoteDesktop &&
+      mainGetLocalBoolOptionSync(kOptionHideTitleBarAndMaximizeOnConnect);
+  if (autoHideAndMaximize && kWindowId == windowId) {
+    stateGlobal.setTabBarHidden(true, allowAutoMaximize: false);
+  }
+
   var lpos = LastWindowPosition.loadFromString(pos);
   if (lpos == null) {
     debugPrint("No window position saved, trying to center the window.");
@@ -2074,6 +2081,14 @@ Future<bool> restoreWindowPosition(WindowType type,
         // No need to change the position of a sub window if no position is saved,
         // since the default position is already centered.
         // https://github.com/rustdesk/rustdesk/blob/317639169359936f7f9f85ef445ec9774218772d/flutter/lib/utils/multi_window_manager.dart#L163
+        if (autoHideAndMaximize && windowId != null) {
+          Future.delayed(Duration(milliseconds: 300), () async {
+            await WindowController.fromWindowId(windowId).maximize();
+            if (kWindowId == windowId) {
+              stateGlobal.setMaximized(true);
+            }
+          });
+        }
         break;
     }
     return true;
@@ -2176,11 +2191,14 @@ Future<bool> restoreWindowPosition(WindowType type,
                 windowId, kWindowEventSetFullscreen, 'true');
           }
         });
-      } else if (lpos.isMaximized == true) {
+      } else if (lpos.isMaximized == true || autoHideAndMaximize) {
         await restoreFrame();
         // An duration is needed to avoid the window being restored after maximized.
         Future.delayed(Duration(milliseconds: 300), () async {
           await wc.maximize();
+          if (kWindowId == windowId) {
+            stateGlobal.setMaximized(true);
+          }
         });
       } else {
         await restoreFrame();
@@ -3990,10 +4008,12 @@ Widget buildVirtualWindowFrame(BuildContext context, Widget child) {
         color: isMainDesktopWindow
             ? Colors.transparent
             : Theme.of(context).colorScheme.background,
-        border: Border.all(
-          color: Theme.of(context).dividerColor,
-          width: stateGlobal.windowBorderWidth.value,
-        ),
+        border: stateGlobal.windowBorderWidth.value > 0
+            ? Border.all(
+                color: Theme.of(context).dividerColor,
+                width: stateGlobal.windowBorderWidth.value,
+              )
+            : null,
         borderRadius: BorderRadius.circular(
           (stateGlobal.fullscreen.isTrue || stateGlobal.isMaximized.isTrue)
               ? 0
@@ -4132,7 +4152,15 @@ List<SubWindowResizeEdge>? get subWindowManagerEnableResizeEdges => isWindows
         SubWindowResizeEdge.top,
         SubWindowResizeEdge.topRight,
       ]
-    : null;
+    : isLinux && stateGlobal.showTabBar.isFalse
+        ? const [
+            SubWindowResizeEdge.left,
+            SubWindowResizeEdge.right,
+            SubWindowResizeEdge.bottomLeft,
+            SubWindowResizeEdge.bottom,
+            SubWindowResizeEdge.bottomRight,
+          ]
+        : null;
 
 void earlyAssert() {
   assert('\1' == '1');

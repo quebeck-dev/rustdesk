@@ -174,6 +174,8 @@ final List<KeyboardShortcutActionGroup> kKeyboardShortcutActionGroups = [
     KeyboardShortcutActionEntry(
         kShortcutActionToggleFullscreen, 'Toggle fullscreen'),
     KeyboardShortcutActionEntry(kShortcutActionToggleToolbar, 'Toggle toolbar'),
+    KeyboardShortcutActionEntry(
+        kShortcutActionToggleTitleBar, 'Toggle title bar'),
     KeyboardShortcutActionEntry(kShortcutActionCloseTab, 'Close tab'),
     KeyboardShortcutActionEntry(
         kShortcutActionSwitchTabNext, 'Switch to next tab'),
@@ -233,7 +235,9 @@ List<KeyboardShortcutActionGroup> filterKeyboardShortcutActionGroupsForPlatform(
       return false;
     }
     if (!cap.includeTabShortcuts && isSwitchTabShortcutAction(id)) return false;
-    if (!cap.includeToolbarShortcut && id == kShortcutActionToggleToolbar) {
+    if (!cap.includeToolbarShortcut &&
+        (id == kShortcutActionToggleToolbar ||
+            id == kShortcutActionToggleTitleBar)) {
       return false;
     }
     if (!cap.includeCloseTabShortcut && id == kShortcutActionCloseTab) {

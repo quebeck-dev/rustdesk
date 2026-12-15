@@ -1,6 +1,7 @@
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:get/get.dart';
+import 'package:window_manager/window_manager.dart';
 
 import '../consts.dart';
 import './platform_model.dart';
@@ -13,6 +14,7 @@ class StateGlobal {
   bool _isMinimized = false;
   final RxBool isMaximized = false.obs;
   final RxBool _showTabBar = true.obs;
+  bool _tabBarHiddenByUser = false;
   final RxDouble _resizeEdgeSize = RxDouble(windowResizeEdgeSize);
   final RxDouble _windowBorderWidth = RxDouble(kWindowBorderWidth);
   final RxBool showRemoteToolBar = false.obs;
@@ -40,8 +42,10 @@ class StateGlobal {
   int get windowId => _windowId;
   RxBool get fullscreen => _fullscreen;
   bool get isMinimized => _isMinimized;
-  double get tabBarHeight => fullscreen.isTrue ? 0 : kDesktopRemoteTabBarHeight;
+  double get tabBarHeight =>
+      (fullscreen.isTrue || showTabBar.isFalse) ? 0 : kDesktopRemoteTabBarHeight;
   RxBool get showTabBar => _showTabBar;
+  bool get tabBarHiddenByUser => _tabBarHiddenByUser;
   RxDouble get resizeEdgeSize => _resizeEdgeSize;
   RxDouble get windowBorderWidth => _windowBorderWidth;
 
@@ -76,10 +80,43 @@ class StateGlobal {
 
   setMinimized(bool v) => _isMinimized = v;
 
+  Future<void> maximizeCurrentWindow() async {
+    if (_fullscreen.isTrue || !isDesktop || isWebDesktop) return;
+    if (windowId == kMainWindowId || windowId < 0) {
+      if (!await windowManager.isMaximized()) {
+        await windowManager.maximize();
+      }
+      setMaximized(true);
+    } else {
+      final wc = WindowController.fromWindowId(windowId);
+      if (!await wc.isMaximized()) {
+        await wc.maximize();
+      }
+      setMaximized(true);
+    }
+  }
+
+  setTabBarHidden(bool hidden, {bool allowAutoMaximize = true}) {
+    if (_tabBarHiddenByUser == hidden) return;
+    _tabBarHiddenByUser = hidden;
+    _showTabBar.value = !_fullscreen.value && !_tabBarHiddenByUser;
+    if (hidden &&
+        allowAutoMaximize &&
+        isDesktop &&
+        !isWebDesktop &&
+        !kUseCompatibleUiMode &&
+        _fullscreen.isFalse &&
+        mainGetLocalBoolOptionSync(kOptionMaximizeOnHideTitleBar)) {
+      maximizeCurrentWindow();
+    }
+  }
+
+  toggleTabBar() => setTabBarHidden(!_tabBarHiddenByUser);
+
   setFullscreen(bool v, {bool procWnd = true}) {
     if (_fullscreen.value != v) {
       _fullscreen.value = v;
-      _showTabBar.value = !_fullscreen.value;
+      _showTabBar.value = !_fullscreen.value && !_tabBarHiddenByUser;
       if (isWebDesktop) {
         procFullscreenWeb();
       } else {
@@ -104,7 +141,8 @@ class StateGlobal {
   procFullscreenNative(bool procWnd) {
     refreshResizeEdgeSize();
     print("fullscreen: $fullscreen, resizeEdgeSize: ${_resizeEdgeSize.value}");
-    _windowBorderWidth.value = fullscreen.isTrue ? 0 : kWindowBorderWidth;
+    _windowBorderWidth.value =
+        (fullscreen.isTrue || isMaximized.isTrue) ? 0 : kWindowBorderWidth;
     if (procWnd) {
       final wc = WindowController.fromWindowId(windowId);
       wc.setFullscreen(_fullscreen.isTrue).then((_) {

@@ -2462,7 +2462,8 @@ class CanvasModel with ChangeNotifier {
 
   _resetCanvasOffset(int displayWidth, int displayHeight) {
     _x = (size.width - displayWidth * _scale) / 2;
-    _y = (size.height - displayHeight * _scale) / 2;
+    final yOffset = (size.height - displayHeight * _scale) / 2;
+    _y = !isMobile && yOffset > 0 ? 0.0 : yOffset;
     if (isMobile) {
       _moveToCenterCursor();
     }

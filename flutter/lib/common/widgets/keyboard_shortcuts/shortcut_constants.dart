@@ -13,6 +13,7 @@ const kShortcutActionToggleRecording = 'toggle_recording';
 const kShortcutActionSwitchSides = 'switch_sides';
 const kShortcutActionCloseTab = 'close_tab';
 const kShortcutActionToggleToolbar = 'toggle_toolbar';
+const kShortcutActionToggleTitleBar = 'toggle_title_bar';
 const kShortcutActionRestartRemote = 'restart_remote';
 const kShortcutActionResetCanvas = 'reset_canvas';
 const kShortcutActionSwitchTabNext = 'switch_tab_next';

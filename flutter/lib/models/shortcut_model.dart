@@ -453,6 +453,14 @@ void registerSessionShortcutActions(
     });
   }
 
+  if (isDesktop && !isWeb && !kUseCompatibleUiMode) {
+    ffi.shortcutModel.register(kShortcutActionToggleTitleBar, () {
+      if (!stateGlobal.fullscreen.value) {
+        stateGlobal.toggleTabBar();
+      }
+    });
+  }
+
   // Toggle Toolbar — desktop only. ToolbarState is window/session-scoped,
   // owned by the RemotePage that hosts this session.
   if (toolbarState != null) {

@@ -539,6 +539,20 @@ class _GeneralState extends State<_General> {
         _OptionCheckBox(context, 'Confirm before closing multiple tabs',
             kOptionEnableConfirmClosingTabs,
             isServer: false),
+      if (!isWeb && !incomingOnly && !kUseCompatibleUiMode) ...[
+        _OptionCheckBox(
+          context,
+          'Maximize window when hiding title bar',
+          kOptionMaximizeOnHideTitleBar,
+          isServer: false,
+        ),
+        _OptionCheckBox(
+          context,
+          'Hide title bar and maximize on connect',
+          kOptionHideTitleBarAndMaximizeOnConnect,
+          isServer: false,
+        ),
+      ],
       if (!incomingOnly)
         _OptionCheckBox(
           context,
