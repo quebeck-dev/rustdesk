@@ -24,6 +24,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-win-linux-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   RUST_VERSION: "1.75"
   LLVM_VERSION: "15.0.6"
@@ -47,9 +51,49 @@ jobs:
       platform: x64
       target_version: Windows10
 
+  test-flutter:
+    name: Flutter/Dart tests
+    needs: [generate-bridge]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          submodules: recursive
+
+      - name: Restore bridge files
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: bridge-artifact
+          path: ./
+
+      - name: Install flutter
+        id: flutter
+        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225 # v2.12.0
+        with:
+          channel: "stable"
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Patch flutter
+        shell: bash
+        run: |
+          if [[ "3.24.5" == ${{ env.FLUTTER_VERSION }} ]]; then
+            cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff "${{ steps.flutter.outputs['CACHE-PATH'] }}"
+            pushd "${{ steps.flutter.outputs['CACHE-PATH'] }}"
+            if ! git apply --reverse --check flutter_3.24.4_dropdown_menu_enableFilter.diff 2>/dev/null; then
+              git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
+            fi
+            popd
+          fi
+
+      - name: Run Flutter/Dart tests
+        working-directory: flutter
+        run: flutter test --timeout 60s
+
   build-windows-x64:
     name: Windows x64 (.exe & .msi)
-    needs: [build-RustDeskTempTopMostWindow, generate-bridge]
+    needs: [build-RustDeskTempTopMostWindow, generate-bridge, test-flutter]
     runs-on: windows-2022
     steps:
       - name: Export GitHub Actions cache environment variables
@@ -179,6 +223,13 @@ jobs:
             Write-Host "Ignore printer driver download error."
           }
 
+      - name: Run Rust tests (Windows)
+        shell: bash
+        run: |
+          FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
+          cargo test --locked --release --lib --features "$FEATURES"
+          cargo test --locked --release -p clipboard
+
       - name: Find Runner.res
         continue-on-error: true
         shell: bash
@@ -241,7 +292,7 @@ jobs:
 
   build-linux-x64:
     name: Linux x64 (.deb)
-    needs: [generate-bridge]
+    needs: [generate-bridge, test-flutter]
     runs-on: ubuntu-22.04
     steps:
       - name: Export GitHub Actions cache environment variables
@@ -281,10 +332,6 @@ jobs:
           RUST_TOOLCHAIN_VERSION=$(cargo --version | awk '{print $2}')
           echo "RUST_TOOLCHAIN_VERSION=$RUST_TOOLCHAIN_VERSION" >> $GITHUB_ENV
 
-      - name: Disable rust bridge build
-        run: |
-          sed -i "s/\[\"cdylib\", \"staticlib\", \"rlib\"\]/\[\"cdylib\"\]/g" Cargo.toml
-
       - name: Restore bridge files
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -298,10 +345,35 @@ jobs:
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
           doNotCache: false
 
-      - name: Install vcpkg dependencies
+      - name: Install vcpkg and Linux test dependencies
         shell: bash
         run: |
-          sudo apt-get install -y libva-dev
+          sudo apt-get install -y \
+            build-essential \
+            clang \
+            cmake \
+            curl \
+            gcc \
+            git \
+            g++ \
+            libasound2-dev \
+            libayatana-appindicator3-dev \
+            libclang-dev \
+            libgstreamer1.0-dev \
+            libgstreamer-plugins-base1.0-dev \
+            libgtk-3-dev \
+            libpulse-dev \
+            libssl-dev \
+            libunwind-dev \
+            libva-dev \
+            libvdpau-dev \
+            libxcb-randr0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxdo-dev \
+            libxfixes-dev \
+            llvm-dev \
+            pkg-config
           if ! $VCPKG_ROOT/vcpkg \
             install \
             --triplet x64-linux \
@@ -315,6 +387,18 @@ jobs:
             done
             exit 1
           fi
+
+      - name: Run Rust tests (Linux)
+        shell: bash
+        run: |
+          cargo test --locked --workspace --no-fail-fast
+          cargo test --locked -p scrap --features hwcodec vaapi
+          cargo test --locked --lib --features hwcodec,flutter,unix-file-copy-paste
+          cargo clean
+
+      - name: Disable rust bridge build
+        run: |
+          sed -i "s/\[\"cdylib\", \"staticlib\", \"rlib\"\]/\[\"cdylib\"\]/g" Cargo.toml
 
       - name: Build Linux deb
         uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8 # commit 2026-05-26
