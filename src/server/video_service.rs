@@ -727,6 +727,8 @@ fn run(vs: VideoService) -> ResultType<()> {
 
     #[cfg(target_os = "linux")]
     let mut would_block_count = 0u32;
+    #[cfg(target_os = "linux")]
+    let mut tcp_bp_skips = 0u32;
     let mut yuv = Vec::new();
     let mut mid_data = Vec::new();
     let mut repeat_encode_counter = 0;
@@ -816,6 +818,22 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
 
         frame_controller.reset();
+
+        #[cfg(target_os = "linux")]
+        if !first_frame
+            && tcp_bp_skips < super::tcp_backpressure::MAX_CONSECUTIVE_SKIPS
+            && DISPLAY_CONN_IDS
+                .lock()
+                .unwrap()
+                .get(&display_idx)
+                .is_some_and(|ids| super::tcp_backpressure::all_tracked_backed_up(ids))
+        {
+            tcp_bp_skips += 1;
+            std::thread::sleep(Duration::from_millis(8).min(spf));
+            continue;
+        } else {
+            tcp_bp_skips = 0;
+        }
 
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
@@ -1698,8 +1716,9 @@ mod tests {
         let mut encoder = scrap::codec::Encoder::new(cfg, false)
             .expect("VaapiVRAM encoder should open when VA-API device is available");
         assert!(encoder.input_texture());
-        assert!(!encoder.support_changing_quality());
-        assert!(encoder.bitrate() > 0);
+        assert!(encoder.support_changing_quality());
+        let initial_bitrate = encoder.bitrate();
+        assert!(initial_bitrate > 0);
         capturer.set_output_texture(true);
         let frame = capturer
             .frame(std::time::Duration::from_millis(33))
@@ -1724,5 +1743,49 @@ mod tests {
             repeat_vf.union,
             Some(base::message_proto::video_frame::Union::H264s(_))
         ));
+
+        // Tiny nudge (<5%) is ignored even with in-place VA-API rate control.
+        encoder
+            .set_quality(0.98)
+            .expect("tiny quality nudge should succeed without error");
+        assert_eq!(encoder.bitrate(), initial_bitrate);
+
+        // In-place VA-API bitrate reduction updates bitrate without forcing an IDR reset.
+        encoder
+            .set_quality(0.3)
+            .expect("VA-API encoder should support in-place bitrate reduction");
+        let lowered_bitrate = encoder.bitrate();
+        assert!(lowered_bitrate < initial_bitrate);
+
+        let reconf_vf = encoder
+            .encode_to_message(scrap::EncodeInput::Repeat, 66)
+            .expect("GPU repeat encode after in-place bitrate drop should produce H264 P-frame");
+        let Some(base::message_proto::video_frame::Union::H264s(reconf_h264s)) = reconf_vf.union
+        else {
+            panic!("expected H264s frame after bitrate update");
+        };
+        assert!(!reconf_h264s.frames.is_empty());
+        assert!(
+            !reconf_h264s.frames[0].key,
+            "in-place VA-API rate control should not force an IDR keyframe"
+        );
+
+        // In-place upward step also applies immediately without forcing an IDR reset.
+        encoder
+            .set_quality(0.8)
+            .expect("VA-API encoder should support in-place bitrate increase");
+        assert!(encoder.bitrate() > lowered_bitrate);
+
+        let up_vf = encoder
+            .encode_to_message(scrap::EncodeInput::Repeat, 99)
+            .expect("GPU repeat encode after in-place bitrate increase should succeed");
+        let Some(base::message_proto::video_frame::Union::H264s(up_h264s)) = up_vf.union else {
+            panic!("expected H264s frame after upward bitrate update");
+        };
+        assert!(!up_h264s.frames.is_empty());
+        assert!(
+            !up_h264s.frames[0].key,
+            "in-place upward VA-API rate update should keep P-frame reference chain"
+        );
     }
 }

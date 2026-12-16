@@ -358,7 +358,10 @@ Replaces: rustdesk-unattended-wayland
 Description: A remote control software (custom VA-API GPU + UI build).
  Changes compared to stock 1.5.5:
  - Linux X11 + Intel VA-API direct GPU capture & encode (DRI3/XDamage to
-   VA-API VPP and h264_vaapi/hevc_vaapi, skipping system RAM copies).
+   VA-API VPP and h264_vaapi/hevc_vaapi, skipping system RAM copies), with
+   in-place VAEncMiscParameterTypeRateControl ABR (zero IDR resets).
+ - Linux host TCP_INFO Send-Q backpressure: defers new frame capture/encode
+   when kernel unsent bytes exceed the low-latency budget.
  - Viewer video queue catch-up: cap queue at 30 frames and skip intermediate
    YUV-to-RGBA/UI renders on backlog to reduce A/V and desktop lag.
  - Desktop UI: Toggle title bar shortcut/toolbar button, maximize on hide
@@ -666,7 +669,7 @@ def stage_libdrmtap_into_deb(so_path):
 
 
 def build_flutter_deb(version, features):
-    version = f"{version}+vaapi2"
+    version = f"{version}+vaapi6"
     if not skip_cargo:
         system2(f'cargo build --locked --features {features} --lib --release')
         ffi_bindgen_function_refactor()
@@ -765,7 +768,7 @@ def assert_staged_binary_is_drm():
 
 
 def build_deb_from_folder(version, binary_folder):
-    version = f"{version}+vaapi2"
+    version = f"{version}+vaapi6"
     os.chdir('flutter')
     system2('mkdir -p tmpdeb/usr/bin/')
     system2('mkdir -p tmpdeb/usr/share/rustdesk')
