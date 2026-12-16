@@ -32,9 +32,9 @@ env:
   RUST_VERSION: "1.75"
   LLVM_VERSION: "15.0.6"
   FLUTTER_VERSION: "3.24.5"
-  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  VCPKG_BINARY_SOURCES: "clear"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
-  VERSION: "1.5.3"
+  VERSION: "1.5.5"
   TAG_NAME: "${{ inputs.release_tag != '' && inputs.release_tag || format('build-{0}', github.ref_name) }}"
   PUBLISH_RELEASE: "${{ github.event_name != 'workflow_dispatch' || inputs.publish_release }}"
 
@@ -388,13 +388,32 @@ jobs:
             exit 1
           fi
 
-      - name: Run Rust tests (Linux)
+      - name: Run Rust tests (Linux release features)
+        shell: bash
+        run: cargo test --locked --lib --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake
+
+      - name: Run Rust tests (Linux scrap & core crates)
         shell: bash
         run: |
-          cargo test --locked --workspace --no-fail-fast
-          cargo test --locked -p scrap --features hwcodec vaapi
-          cargo test --locked --lib --features hwcodec,flutter,unix-file-copy-paste
+          cargo test --locked -p scrap --features hwcodec,drm
+          cargo test --locked -p clipboard --features unix-file-copy-paste
+          cargo test --locked -p base
+          cargo test --locked -p hbb_common
           cargo clean
+
+      - name: Build libdrmtap
+        shell: bash
+        run: |
+          sudo apt-get install -y meson ninja-build pkg-config \
+            libdrm-dev libegl1-mesa-dev libgles2-mesa-dev
+          python3 - <<'PY'
+          import importlib.util, sys
+          spec = importlib.util.spec_from_file_location("b", "build.py")
+          b = importlib.util.module_from_spec(spec)
+          sys.argv = ["build.py"]
+          spec.loader.exec_module(b)
+          print(f"::notice::built {b.build_libdrmtap_so()}")
+          PY
 
       - name: Disable rust bridge build
         run: |
@@ -458,7 +477,8 @@ jobs:
 
             pushd /workspace
             export VCPKG_ROOT=/opt/artifacts/vcpkg
-            cargo build --locked --lib --features hwcodec,flutter,unix-file-copy-paste --release
+            export DRMTAP_PREBUILT_DIR=/workspace/third_party/libdrmtap/build-pkg
+            cargo build --locked --lib --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake --release
             rm -rf target/release/deps target/release/build
             rm -rf ~/.cargo
 
