@@ -31,6 +31,8 @@ VaapiVramEncoder *vaapi_vram_enc_create(void *hw_dev_ref_ptr,
 int vaapi_vram_enc_encode(VaapiVramEncoder *enc, uint32_t rgb_surface_id,
                           int64_t pts_ms);
 int vaapi_vram_enc_encode_repeat(VaapiVramEncoder *enc, int64_t pts_ms);
+int vaapi_vram_enc_set_bitrate(VaapiVramEncoder *enc, int kbs);
+int vaapi_vram_enc_is_inplace_rc(const VaapiVramEncoder *enc);
 void vaapi_vram_enc_destroy(VaapiVramEncoder *enc);
 
 #ifdef __cplusplus

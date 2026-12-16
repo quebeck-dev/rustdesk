@@ -5,6 +5,7 @@ use std::{
     os::raw::{c_char, c_int},
     slice,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use base::message_proto::{EncodedVideoFrame, EncodedVideoFrames, VideoFrame};
@@ -65,6 +66,8 @@ extern "C" {
         pts_ms: i64,
     ) -> c_int;
     fn vaapi_vram_enc_encode_repeat(enc: *mut CVaapiVramEncoder, pts_ms: i64) -> c_int;
+    fn vaapi_vram_enc_set_bitrate(enc: *mut CVaapiVramEncoder, kbs: c_int) -> c_int;
+    fn vaapi_vram_enc_is_inplace_rc(enc: *const CVaapiVramEncoder) -> c_int;
     fn vaapi_vram_enc_destroy(enc: *mut CVaapiVramEncoder);
 }
 
@@ -162,9 +165,55 @@ pub struct VaapiVramEncoder {
     raw: *mut CVaapiVramEncoder,
     packets: *mut Vec<EncodedPacket>,
     format: CodecFormat,
+    codec_name: String,
     width: usize,
     height: usize,
     bitrate: u32,
+    last_reconfig: Option<Instant>,
+}
+
+const VAAPI_UPGRADE_COOLDOWN: Duration = Duration::from_secs(15);
+
+fn next_vaapi_bitrate(
+    current_kbs: u32,
+    requested_kbs: u32,
+    elapsed_since_last: Option<Duration>,
+    inplace_rc: bool,
+) -> Option<u32> {
+    if requested_kbs == 0 || requested_kbs == current_kbs {
+        return None;
+    }
+    if current_kbs == 0 {
+        return Some(requested_kbs);
+    }
+    if inplace_rc {
+        // In-place VAEncMiscParameterTypeRateControl updates bitrate without an IDR reset.
+        if current_kbs.abs_diff(requested_kbs).saturating_mul(20) >= current_kbs {
+            return Some(requested_kbs);
+        }
+        return None;
+    }
+    if requested_kbs < current_kbs {
+        // Apply >=20% congestion cuts immediately so Send-Q drains without delay.
+        if requested_kbs.saturating_mul(5) <= current_kbs.saturating_mul(4) {
+            return Some(requested_kbs);
+        }
+        return None;
+    }
+    // Gate upward climbs with a 15s cooldown and >=25% threshold to avoid IDR oscillation.
+    if elapsed_since_last.is_some_and(|d| d < VAAPI_UPGRADE_COOLDOWN) {
+        return None;
+    }
+    if requested_kbs < current_kbs.saturating_add(current_kbs / 4) {
+        return None;
+    }
+    // Clamp gradual ABR probes to +33% per step; allow full jumps on >=2x preset switches.
+    let target = if requested_kbs >= current_kbs.saturating_mul(2) {
+        requested_kbs
+    } else {
+        requested_kbs.min(current_kbs.saturating_add((current_kbs / 3).max(1)))
+    };
+    Some(target)
 }
 
 extern "C" fn on_packet(
@@ -258,9 +307,11 @@ impl EncoderApi for VaapiVramEncoder {
             raw,
             packets,
             format,
+            codec_name: config.codec_name,
             width: config.width,
             height: config.height,
             bitrate,
+            last_reconfig: None,
         })
     }
 
@@ -327,7 +378,27 @@ impl EncoderApi for VaapiVramEncoder {
         true
     }
 
-    fn set_quality(&mut self, _ratio: f32) -> ResultType<()> {
+    fn set_quality(&mut self, ratio: f32) -> ResultType<()> {
+        let requested_bitrate = HwRamEncoder::bitrate(&self.codec_name, self.width, self.height, ratio);
+        let inplace_rc = unsafe { vaapi_vram_enc_is_inplace_rc(self.raw) != 0 };
+        let elapsed = self.last_reconfig.map(|t| t.elapsed());
+        if let Some(new_bitrate) =
+            next_vaapi_bitrate(self.bitrate, requested_bitrate, elapsed, inplace_rc)
+        {
+            let rc = unsafe { vaapi_vram_enc_set_bitrate(self.raw, new_bitrate as c_int) };
+            if rc != 0 {
+                bail!("VA-API VRAM set bitrate failed: {rc}");
+            }
+            log::info!(
+                "Updated Linux X11 VA-API GPU encoder {} bitrate ({}): {} -> {} kbps (ratio={ratio:.3})",
+                self.codec_name,
+                if inplace_rc { "in-place" } else { "reopen" },
+                self.bitrate,
+                new_bitrate
+            );
+            self.bitrate = new_bitrate;
+            self.last_reconfig = Some(Instant::now());
+        }
         Ok(())
     }
 
@@ -336,7 +407,7 @@ impl EncoderApi for VaapiVramEncoder {
     }
 
     fn support_changing_quality(&self) -> bool {
-        false
+        true
     }
 
     fn latency_free(&self) -> bool {
@@ -378,6 +449,52 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_bitrate_reconfigure_threshold_skips_noise_and_applies_meaningful_steps() {
+        assert_eq!(next_vaapi_bitrate(5000, 0, None, false), None);
+        assert_eq!(next_vaapi_bitrate(5000, 5000, None, false), None);
+        assert_eq!(next_vaapi_bitrate(5000, 4200, None, false), None);
+        assert_eq!(next_vaapi_bitrate(5000, 6000, None, false), None);
+
+        // In-place VA-API RC tracks >=5% steps smoothly in both directions without cooldown.
+        assert_eq!(
+            next_vaapi_bitrate(5000, 5100, Some(Duration::from_secs(1)), true),
+            None
+        );
+        assert_eq!(
+            next_vaapi_bitrate(5000, 5250, Some(Duration::from_secs(1)), true),
+            Some(5250)
+        );
+        assert_eq!(
+            next_vaapi_bitrate(5000, 4750, Some(Duration::from_secs(1)), true),
+            Some(4750)
+        );
+
+        // Fallback reopen path: downward >=20% cuts apply immediately.
+        assert_eq!(
+            next_vaapi_bitrate(5000, 4000, Some(Duration::from_secs(1)), false),
+            Some(4000)
+        );
+        assert_eq!(
+            next_vaapi_bitrate(5000, 2000, Some(Duration::from_secs(0)), false),
+            Some(2000)
+        );
+
+        // Fallback reopen path: upward climbs are cooldown-gated and clamped to +33% below 2x.
+        assert_eq!(
+            next_vaapi_bitrate(1200, 1900, Some(Duration::from_secs(5)), false),
+            None
+        );
+        assert_eq!(
+            next_vaapi_bitrate(1200, 1900, Some(Duration::from_secs(15)), false),
+            Some(1600)
+        );
+        assert_eq!(
+            next_vaapi_bitrate(1200, 3000, Some(Duration::from_secs(15)), false),
+            Some(3000)
+        );
+    }
+
+    #[test]
     fn x11_vaapi_gpu_capture_and_encode_roundtrip() {
         if std::env::var_os("DISPLAY").is_none() || !crate::is_x11() {
             return;
@@ -412,7 +529,7 @@ mod tests {
         .expect("h264_vaapi GPU encoder should open when VA-API device is available");
 
         assert!(encoder.input_texture());
-        assert!(!encoder.support_changing_quality());
+        assert!(encoder.support_changing_quality());
         assert!(encoder.latency_free());
         assert!(encoder.is_hardware());
 
@@ -450,5 +567,23 @@ mod tests {
         };
         assert!(!rep_h264s.frames.is_empty());
         assert!(!rep_h264s.frames[0].data.is_empty());
+
+        let high_bitrate = encoder.bitrate();
+        encoder
+            .set_quality(0.3)
+            .expect("dynamic bitrate reduction on h264_vaapi should succeed");
+        assert!(encoder.bitrate() < high_bitrate);
+
+        let reduced_repeat = encoder
+            .encode_to_message(EncodeInput::Repeat, 66)
+            .expect("repeat encode after dynamic bitrate change should succeed");
+        let Some(base::message_proto::video_frame::Union::H264s(reduced_h264s)) =
+            reduced_repeat.union
+        else {
+            panic!("expected H264s repeat frame after bitrate change");
+        };
+        assert!(!reduced_h264s.frames.is_empty());
+        assert!(!reduced_h264s.frames[0].data.is_empty());
+        assert!(!reduced_h264s.frames[0].key);
     }
 }

@@ -594,6 +594,15 @@ impl Connection<'_> {
         #[cfg(target_os = "android")]
         let control_permissions = None;
         let _raii_id = raii::ConnectionID::new(id);
+        #[cfg(target_os = "linux")]
+        let _raii_tcp_bp = match &stream {
+            super::Stream::Tcp(_) => Some(super::tcp_backpressure::register_tcp_socket(
+                id,
+                stream.local_addr(),
+                addr,
+            )),
+            _ => None,
+        };
         let _raii_control_permissions_id =
             raii::ControlPermissionsID::new(id, &control_permissions);
         let salt = Config::get_effective_permanent_password_salt();

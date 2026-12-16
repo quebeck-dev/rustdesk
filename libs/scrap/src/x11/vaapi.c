@@ -5,6 +5,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -216,6 +217,19 @@ struct VaapiVramEncoder {
     char codec_name[64];
     int gop;
     int fps;
+    int kbs;
+    VAAPIDynLoadFunctions *orig_funcs_ptr;
+    VAAPIDynLoadFunctions orig_funcs;
+    VAAPIDynLoadFunctions wrapped_funcs;
+    VAContextID enc_va_ctx;
+    int opening_avctx;
+    int hook_installed;
+    int has_rc_template;
+    VAEncMiscParameterRateControl rc_template;
+    int has_hrd_template;
+    VAEncMiscParameterHRD hrd_template;
+    int rc_dirty;
+    int pending_kbs;
     VaapiPacketCallback cb;
     void *cb_ctx;
 };
@@ -676,6 +690,181 @@ static int do_encode_frame(VaapiVramEncoder *enc, AVFrame *frame,
     return encoded ? 0 : -1;
 }
 
+#define MAX_VA_ENC_HOOKS 16
+
+static pthread_mutex_t g_va_hook_mu = PTHREAD_MUTEX_INITIALIZER;
+static VaapiVramEncoder *g_va_hooks[MAX_VA_ENC_HOOKS];
+
+static void va_hook_register(VaapiVramEncoder *enc) {
+    pthread_mutex_lock(&g_va_hook_mu);
+    for (int i = 0; i < MAX_VA_ENC_HOOKS; i++) {
+        if (g_va_hooks[i] == NULL || g_va_hooks[i] == enc) {
+            g_va_hooks[i] = enc;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_va_hook_mu);
+}
+
+static void va_hook_unregister(VaapiVramEncoder *enc) {
+    pthread_mutex_lock(&g_va_hook_mu);
+    for (int i = 0; i < MAX_VA_ENC_HOOKS; i++) {
+        if (g_va_hooks[i] == enc) {
+            g_va_hooks[i] = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_va_hook_mu);
+}
+
+static VaapiVramEncoder *va_hook_find(VADisplay dpy) {
+    VaapiVramEncoder *found = NULL;
+    pthread_mutex_lock(&g_va_hook_mu);
+    for (int i = 0; i < MAX_VA_ENC_HOOKS; i++) {
+        if (g_va_hooks[i] && g_va_hooks[i]->va_dpy == dpy) {
+            found = g_va_hooks[i];
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_va_hook_mu);
+    return found;
+}
+
+static VAStatus hook_vaCreateContext(VADisplay dpy, VAConfigID config_id,
+                                     int picture_width, int picture_height,
+                                     int flag, VASurfaceID *render_targets,
+                                     int num_render_targets,
+                                     VAContextID *context) {
+    VaapiVramEncoder *enc = va_hook_find(dpy);
+    if (!enc || !enc->orig_funcs.vaCreateContext) {
+        return VA_STATUS_ERROR_INVALID_DISPLAY;
+    }
+    VAStatus st = enc->orig_funcs.vaCreateContext(
+        dpy, config_id, picture_width, picture_height, flag, render_targets,
+        num_render_targets, context);
+    if (st == VA_STATUS_SUCCESS && context && enc->opening_avctx) {
+        enc->enc_va_ctx = *context;
+        enc->has_rc_template = 0;
+        enc->has_hrd_template = 0;
+        enc->rc_dirty = 0;
+    }
+    return st;
+}
+
+static VAStatus hook_vaCreateBuffer(VADisplay dpy, VAContextID context,
+                                    VABufferType type, unsigned int size,
+                                    unsigned int num_elements, void *data,
+                                    VABufferID *buf_id) {
+    VaapiVramEncoder *enc = va_hook_find(dpy);
+    if (!enc || !enc->orig_funcs.vaCreateBuffer) {
+        return VA_STATUS_ERROR_INVALID_DISPLAY;
+    }
+    if (context == enc->enc_va_ctx && type == VAEncMiscParameterBufferType &&
+        data != NULL && num_elements >= 1) {
+        const VAEncMiscParameterBuffer *misc =
+            (const VAEncMiscParameterBuffer *)data;
+        if (misc->type == VAEncMiscParameterTypeRateControl &&
+            size >= sizeof(VAEncMiscParameterBuffer) +
+                        sizeof(VAEncMiscParameterRateControl)) {
+            memcpy(&enc->rc_template, misc->data, sizeof(enc->rc_template));
+            enc->has_rc_template = 1;
+        } else if (misc->type == VAEncMiscParameterTypeHRD &&
+                   size >= sizeof(VAEncMiscParameterBuffer) +
+                               sizeof(VAEncMiscParameterHRD)) {
+            memcpy(&enc->hrd_template, misc->data, sizeof(enc->hrd_template));
+            enc->has_hrd_template = 1;
+        }
+    }
+    return enc->orig_funcs.vaCreateBuffer(dpy, context, type, size,
+                                          num_elements, data, buf_id);
+}
+
+static VAStatus hook_vaEndPicture(VADisplay dpy, VAContextID context) {
+    VaapiVramEncoder *enc = va_hook_find(dpy);
+    if (!enc || !enc->orig_funcs.vaEndPicture) {
+        return VA_STATUS_ERROR_INVALID_DISPLAY;
+    }
+    VABufferID rc_buf = VA_INVALID_ID;
+    VABufferID hrd_buf = VA_INVALID_ID;
+    if (context == enc->enc_va_ctx && enc->rc_dirty && enc->has_rc_template &&
+        enc->orig_funcs.vaCreateBuffer && enc->orig_funcs.vaRenderPicture) {
+        int64_t target_bps = (int64_t)enc->pending_kbs * 1000;
+        int64_t max_bps = (target_bps * 11) / 10;
+        if (max_bps < target_bps) max_bps = target_bps;
+        if (max_bps > UINT32_MAX) max_bps = UINT32_MAX;
+
+        unsigned char rc_raw[sizeof(VAEncMiscParameterBuffer) +
+                             sizeof(VAEncMiscParameterRateControl)];
+        memset(rc_raw, 0, sizeof(rc_raw));
+        VAEncMiscParameterBuffer *rc_hdr = (VAEncMiscParameterBuffer *)rc_raw;
+        rc_hdr->type = VAEncMiscParameterTypeRateControl;
+        VAEncMiscParameterRateControl rc = enc->rc_template;
+        rc.bits_per_second = (uint32_t)max_bps;
+        rc.target_percentage = 91;
+        rc.rc_flags.bits.reset = 1;
+        memcpy(rc_hdr->data, &rc, sizeof(rc));
+
+        if (enc->orig_funcs.vaCreateBuffer(dpy, context,
+                                           VAEncMiscParameterBufferType,
+                                           (unsigned int)sizeof(rc_raw), 1,
+                                           rc_raw, &rc_buf) ==
+            VA_STATUS_SUCCESS) {
+            (void)enc->orig_funcs.vaRenderPicture(dpy, context, &rc_buf, 1);
+        }
+
+        if (enc->has_hrd_template) {
+            int64_t buf_bits = target_bps;
+            if (buf_bits < 256000) buf_bits = 256000;
+            if (buf_bits > INT_MAX) buf_bits = INT_MAX;
+
+            unsigned char hrd_raw[sizeof(VAEncMiscParameterBuffer) +
+                                  sizeof(VAEncMiscParameterHRD)];
+            memset(hrd_raw, 0, sizeof(hrd_raw));
+            VAEncMiscParameterBuffer *hrd_hdr =
+                (VAEncMiscParameterBuffer *)hrd_raw;
+            hrd_hdr->type = VAEncMiscParameterTypeHRD;
+            VAEncMiscParameterHRD hrd = enc->hrd_template;
+            hrd.buffer_size = (uint32_t)buf_bits;
+            hrd.initial_buffer_fullness = (uint32_t)(buf_bits / 2);
+            memcpy(hrd_hdr->data, &hrd, sizeof(hrd));
+
+            if (enc->orig_funcs.vaCreateBuffer(dpy, context,
+                                               VAEncMiscParameterBufferType,
+                                               (unsigned int)sizeof(hrd_raw), 1,
+                                               hrd_raw, &hrd_buf) ==
+                VA_STATUS_SUCCESS) {
+                (void)enc->orig_funcs.vaRenderPicture(dpy, context, &hrd_buf,
+                                                      1);
+            }
+        }
+        enc->rc_dirty = 0;
+    }
+
+    VAStatus st = enc->orig_funcs.vaEndPicture(dpy, context);
+    if (enc->orig_funcs.vaDestroyBuffer) {
+        if (rc_buf != VA_INVALID_ID) {
+            (void)enc->orig_funcs.vaDestroyBuffer(dpy, rc_buf);
+        }
+        if (hrd_buf != VA_INVALID_ID) {
+            (void)enc->orig_funcs.vaDestroyBuffer(dpy, hrd_buf);
+        }
+    }
+    return st;
+}
+
+static VAStatus hook_vaDestroyContext(VADisplay dpy, VAContextID context) {
+    VaapiVramEncoder *enc = va_hook_find(dpy);
+    if (!enc || !enc->orig_funcs.vaDestroyContext) {
+        return VA_STATUS_ERROR_INVALID_DISPLAY;
+    }
+    if (context == enc->enc_va_ctx) {
+        enc->enc_va_ctx = VA_INVALID_ID;
+        enc->has_rc_template = 0;
+        enc->has_hrd_template = 0;
+        enc->rc_dirty = 0;
+    }
+    return enc->orig_funcs.vaDestroyContext(dpy, context);
+}
+
 static AVCodecContext *open_vaapi_avctx(VaapiVramEncoder *enc, int kbs) {
     const AVCodec *codec = avcodec_find_encoder_by_name(enc->codec_name);
     if (!codec) return NULL;
@@ -693,7 +882,16 @@ static AVCodecContext *open_vaapi_avctx(VaapiVramEncoder *enc, int kbs) {
     c->gop_size = (enc->gop > 0 && enc->gop < INT16_MAX) ? enc->gop : INT16_MAX;
     c->keyint_min = INT_MAX;
     if (kbs > 0) {
-        c->bit_rate = (int64_t)kbs * 1000;
+        int64_t target_bps = (int64_t)kbs * 1000;
+        int64_t max_bps = (target_bps * 11) / 10;
+        if (max_bps < target_bps) max_bps = target_bps;
+        int64_t buf_bits = target_bps;
+        if (buf_bits < 256000) buf_bits = 256000;
+        if (buf_bits > INT_MAX) buf_bits = INT_MAX;
+        c->bit_rate = target_bps;
+        c->rc_max_rate = max_bps;
+        c->rc_buffer_size = (int)buf_bits;
+        c->rc_initial_buffer_occupancy = c->rc_buffer_size / 2;
     }
     c->time_base = av_make_q(1, 1000);
     c->framerate = av_make_q(enc->fps > 0 ? enc->fps : 30, 1);
@@ -716,7 +914,11 @@ static AVCodecContext *open_vaapi_avctx(VaapiVramEncoder *enc, int kbs) {
         return NULL;
     }
     (void)av_opt_set_int(c->priv_data, "idr_interval", INT_MAX, 0);
-    if (avcodec_open2(c, codec, NULL) < 0) {
+    (void)av_opt_set(c->priv_data, "rc_mode", "VBR", 0);
+    enc->opening_avctx = 1;
+    int open_rc = avcodec_open2(c, codec, NULL);
+    enc->opening_avctx = 0;
+    if (open_rc < 0) {
         avcodec_free_context(&c);
         return NULL;
     }
@@ -737,11 +939,13 @@ VaapiVramEncoder *vaapi_vram_enc_create(void *hw_dev_ref_ptr,
     if (!enc) return NULL;
     enc->vpp_cfg = VA_INVALID_ID;
     enc->vpp_ctx = VA_INVALID_ID;
+    enc->enc_va_ctx = VA_INVALID_ID;
     enc->width = width;
     enc->height = height;
     snprintf(enc->codec_name, sizeof(enc->codec_name), "%s", codec_name);
     enc->gop = gop;
     enc->fps = fps;
+    enc->kbs = kbs;
     enc->cb = cb;
     enc->cb_ctx = cb_ctx;
 
@@ -761,6 +965,21 @@ VaapiVramEncoder *vaapi_vram_enc_create(void *hw_dev_ref_ptr,
     if (!enc->va_dpy) {
         vaapi_vram_enc_destroy(enc);
         return NULL;
+    }
+
+    if (va_hwctx->funcs && va_hwctx->funcs->vaCreateContext &&
+        va_hwctx->funcs->vaCreateBuffer && va_hwctx->funcs->vaRenderPicture &&
+        va_hwctx->funcs->vaEndPicture && va_hwctx->funcs->vaDestroyContext) {
+        enc->orig_funcs_ptr = va_hwctx->funcs;
+        enc->orig_funcs = *va_hwctx->funcs;
+        enc->wrapped_funcs = enc->orig_funcs;
+        enc->wrapped_funcs.vaCreateContext = hook_vaCreateContext;
+        enc->wrapped_funcs.vaCreateBuffer = hook_vaCreateBuffer;
+        enc->wrapped_funcs.vaEndPicture = hook_vaEndPicture;
+        enc->wrapped_funcs.vaDestroyContext = hook_vaDestroyContext;
+        va_hook_register(enc);
+        va_hwctx->funcs = &enc->wrapped_funcs;
+        enc->hook_installed = 1;
     }
 
     enc->hw_frames_ref = av_hwframe_ctx_alloc(enc->hw_dev_ref);
@@ -879,11 +1098,49 @@ int vaapi_vram_enc_encode_repeat(VaapiVramEncoder *enc, int64_t pts_ms) {
     return rc;
 }
 
+int vaapi_vram_enc_is_inplace_rc(const VaapiVramEncoder *enc) {
+    return (enc && enc->hook_installed && enc->enc_va_ctx != VA_INVALID_ID &&
+            enc->has_rc_template)
+               ? 1
+               : 0;
+}
+
+int vaapi_vram_enc_set_bitrate(VaapiVramEncoder *enc, int kbs) {
+    if (!enc || kbs <= 0) return -1;
+    if (kbs == enc->kbs) return 0;
+
+    if (vaapi_vram_enc_is_inplace_rc(enc)) {
+        enc->pending_kbs = kbs;
+        enc->rc_dirty = 1;
+        enc->kbs = kbs;
+        return 0;
+    }
+
+    AVCodecContext *next = open_vaapi_avctx(enc, kbs);
+    if (!next) return -1;
+
+    if (enc->avctx) {
+        avcodec_free_context(&enc->avctx);
+    }
+    enc->avctx = next;
+    enc->kbs = kbs;
+    return 0;
+}
+
 void vaapi_vram_enc_destroy(VaapiVramEncoder *enc) {
     if (!enc) return;
     if (enc->last_frame) av_frame_free(&enc->last_frame);
     if (enc->pkt) av_packet_free(&enc->pkt);
     if (enc->avctx) avcodec_free_context(&enc->avctx);
+    if (enc->hook_installed && enc->hw_dev_ref) {
+        AVHWDeviceContext *hw_dev = (AVHWDeviceContext *)enc->hw_dev_ref->data;
+        AVVAAPIDeviceContext *va_hwctx = (AVVAAPIDeviceContext *)hw_dev->hwctx;
+        if (va_hwctx->funcs == &enc->wrapped_funcs) {
+            va_hwctx->funcs = enc->orig_funcs_ptr;
+        }
+        va_hook_unregister(enc);
+        enc->hook_installed = 0;
+    }
     if (enc->hw_frames_ref) av_buffer_unref(&enc->hw_frames_ref);
     if (enc->va_dpy) {
         if (enc->vpp_ctx != VA_INVALID_ID && enc->syms.vaDestroyContext) {
