@@ -21,6 +21,10 @@ impl Capturer {
 
 impl TraitCapturer for Capturer {
     fn frame<'a>(&'a mut self, _timeout: Duration) -> io::Result<Frame<'a>> {
+        #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+        if let Some(res) = self.0.frame_texture() {
+            return Ok(Frame::Texture((res?, 0)));
+        }
         let width = self.width();
         let height = self.height();
         let pixfmt = self.0.display().pixfmt();
@@ -30,6 +34,16 @@ impl TraitCapturer for Capturer {
             width,
             height,
         )))
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    fn device(&self) -> crate::AdapterDevice {
+        self.0.device()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    fn set_output_texture(&mut self, texture: bool) {
+        self.0.set_output_texture(texture);
     }
 }
 

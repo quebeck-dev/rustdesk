@@ -11,6 +11,8 @@ use crate::hwcodec::*;
 use crate::mediacodec::{MediaCodecDecoder, H264_DECODER_SUPPORT, H265_DECODER_SUPPORT};
 #[cfg(feature = "vram")]
 use crate::vram::*;
+#[cfg(all(target_os = "linux", feature = "hwcodec"))]
+use crate::x11::vaapi::{VaapiVramEncoder, VaapiVramEncoderConfig};
 use crate::{
     aom::{self, AomDecoder, AomEncoder, AomEncoderConfig},
     common::GoogleImage,
@@ -55,6 +57,8 @@ pub enum EncoderCfg {
     HWRAM(HwRamEncoderConfig),
     #[cfg(feature = "vram")]
     VRAM(VRamEncoderConfig),
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    VaapiVRAM(VaapiVramEncoderConfig),
 }
 
 pub trait EncoderApi {
@@ -66,8 +70,10 @@ pub trait EncoderApi {
 
     fn yuvfmt(&self) -> EncodeYuvFormat;
 
-    #[cfg(feature = "vram")]
-    fn input_texture(&self) -> bool;
+    #[cfg(any(feature = "vram", all(target_os = "linux", feature = "hwcodec")))]
+    fn input_texture(&self) -> bool {
+        false
+    }
 
     fn set_quality(&mut self, ratio: f32) -> ResultType<()>;
 
@@ -162,6 +168,16 @@ impl Encoder {
                     log::error!("new vram encoder failed: {e:?}, clear config");
                     HwCodecConfig::clear(true, true);
                     *ENCODE_CODEC_FORMAT.lock().unwrap() = CodecFormat::VP9;
+                    Err(e)
+                }
+            },
+            #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+            EncoderCfg::VaapiVRAM(_) => match VaapiVramEncoder::new(config, i444) {
+                Ok(tex) => Ok(Encoder {
+                    codec: Box::new(tex),
+                }),
+                Err(e) => {
+                    log::error!("new vaapi vram encoder failed: {e:?}");
                     Err(e)
                 }
             },
@@ -392,6 +408,14 @@ impl Encoder {
                     return;
                 }
             },
+            #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+            EncoderCfg::VaapiVRAM(vaapi) => {
+                if vaapi.codec_name.contains("h264") {
+                    CodecFormat::H264
+                } else {
+                    CodecFormat::H265
+                }
+            }
         };
         let current = ENCODE_CODEC_FORMAT.lock().unwrap().clone();
         if current != format {
@@ -415,6 +439,8 @@ impl Encoder {
             EncoderCfg::HWRAM(_) => false,
             #[cfg(feature = "vram")]
             EncoderCfg::VRAM(_) => false,
+            #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+            EncoderCfg::VaapiVRAM(_) => false,
         };
         prefer_i444 && i444_useable && !decodings.is_empty()
     }
@@ -636,24 +662,36 @@ impl Decoder {
         _pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
+        self.handle_video_frame_ex(frame, rgb, _texture, _pixelbuffer, chroma, true)
+    }
+
+    pub fn handle_video_frame_ex(
+        &mut self,
+        frame: &video_frame::Union,
+        rgb: &mut ImageRgb,
+        _texture: &mut ImageTexture,
+        _pixelbuffer: &mut bool,
+        chroma: &mut Option<Chroma>,
+        convert_rgb: bool,
+    ) -> ResultType<bool> {
         match frame {
             video_frame::Union::Vp8s(vp8s) => {
                 if let Some(vp8) = &mut self.vp8 {
-                    Decoder::handle_vpxs_video_frame(vp8, vp8s, rgb, chroma)
+                    Decoder::handle_vpxs_video_frame(vp8, vp8s, rgb, chroma, convert_rgb)
                 } else {
                     bail!("vp8 decoder not available");
                 }
             }
             video_frame::Union::Vp9s(vp9s) => {
                 if let Some(vp9) = &mut self.vp9 {
-                    Decoder::handle_vpxs_video_frame(vp9, vp9s, rgb, chroma)
+                    Decoder::handle_vpxs_video_frame(vp9, vp9s, rgb, chroma, convert_rgb)
                 } else {
                     bail!("vp9 decoder not available");
                 }
             }
             video_frame::Union::Av1s(av1s) => {
                 if let Some(av1) = &mut self.av1 {
-                    Decoder::handle_av1s_video_frame(av1, av1s, rgb, chroma)
+                    Decoder::handle_av1s_video_frame(av1, av1s, rgb, chroma, convert_rgb)
                 } else {
                     bail!("av1 decoder not available");
                 }
@@ -668,7 +706,13 @@ impl Decoder {
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h264_ram {
-                    return Decoder::handle_hwram_video_frame(decoder, h264s, rgb, &mut self.i420);
+                    return Decoder::handle_hwram_video_frame(
+                        decoder,
+                        h264s,
+                        rgb,
+                        &mut self.i420,
+                        convert_rgb,
+                    );
                 }
                 Err(anyhow!("don't support h264!"))
             }
@@ -682,7 +726,13 @@ impl Decoder {
                 }
                 #[cfg(feature = "hwcodec")]
                 if let Some(decoder) = &mut self.h265_ram {
-                    return Decoder::handle_hwram_video_frame(decoder, h265s, rgb, &mut self.i420);
+                    return Decoder::handle_hwram_video_frame(
+                        decoder,
+                        h265s,
+                        rgb,
+                        &mut self.i420,
+                        convert_rgb,
+                    );
                 }
                 Err(anyhow!("don't support h265!"))
             }
@@ -714,6 +764,7 @@ impl Decoder {
         vpxs: &EncodedVideoFrames,
         rgb: &mut ImageRgb,
         chroma: &mut Option<Chroma>,
+        convert_rgb: bool,
     ) -> ResultType<bool> {
         let mut last_frame = vpxcodec::Image::new();
         for vpx in vpxs.frames.iter() {
@@ -730,7 +781,9 @@ impl Decoder {
             Ok(false)
         } else {
             *chroma = Some(last_frame.chroma());
-            last_frame.to(rgb);
+            if convert_rgb {
+                last_frame.to(rgb);
+            }
             Ok(true)
         }
     }
@@ -741,6 +794,7 @@ impl Decoder {
         av1s: &EncodedVideoFrames,
         rgb: &mut ImageRgb,
         chroma: &mut Option<Chroma>,
+        convert_rgb: bool,
     ) -> ResultType<bool> {
         let mut last_frame = aom::Image::new();
         for av1 in av1s.frames.iter() {
@@ -757,7 +811,9 @@ impl Decoder {
             Ok(false)
         } else {
             *chroma = Some(last_frame.chroma());
-            last_frame.to(rgb);
+            if convert_rgb {
+                last_frame.to(rgb);
+            }
             Ok(true)
         }
     }
@@ -769,14 +825,20 @@ impl Decoder {
         frames: &EncodedVideoFrames,
         rgb: &mut ImageRgb,
         i420: &mut Vec<u8>,
+        convert_rgb: bool,
     ) -> ResultType<bool> {
         let mut ret = false;
         for h264 in frames.frames.iter() {
-            for image in decoder.decode(&h264.data)? {
-                // TODO: just process the last frame
-                if image.to_fmt(rgb, i420).is_ok() {
-                    ret = true;
+            let images = decoder.decode(&h264.data)?;
+            if convert_rgb {
+                for image in images {
+                    // TODO: just process the last frame
+                    if image.to_fmt(rgb, i420).is_ok() {
+                        ret = true;
+                    }
                 }
+            } else if !images.is_empty() {
+                ret = true;
             }
         }
         return Ok(ret);

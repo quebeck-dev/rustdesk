@@ -355,7 +355,14 @@ Depends: libgtk-3-0t64 | libgtk-3-0, libxcb-randr0, libxdo3 | libxdo4, libxfixes
 Recommends: libayatana-appindicator3-1, libdrm2 (>= 2.4.101), libegl1, libgles2
 Conflicts: rustdesk-unattended-wayland
 Replaces: rustdesk-unattended-wayland
-Description: A remote control software.
+Description: A remote control software (custom VA-API GPU + UI build).
+ Changes compared to stock 1.5.5:
+ - Linux X11 + Intel VA-API direct GPU capture & encode (DRI3/XDamage to
+   VA-API VPP and h264_vaapi/hevc_vaapi, skipping system RAM copies).
+ - Viewer video queue catch-up: cap queue at 30 frames and skip intermediate
+   YUV-to-RGBA/UI renders on backlog to reduce A/V and desktop lag.
+ - Desktop UI: Toggle title bar shortcut/toolbar button, maximize on hide
+   title bar, and hide title bar & maximize on connect options.
 
 """ % (version, get_deb_arch(), get_deb_extra_depends())
     file = open(control_file_path, "w")
@@ -659,6 +666,7 @@ def stage_libdrmtap_into_deb(so_path):
 
 
 def build_flutter_deb(version, features):
+    version = f"{version}+vaapi2"
     if not skip_cargo:
         system2(f'cargo build --locked --features {features} --lib --release')
         ffi_bindgen_function_refactor()
@@ -757,6 +765,7 @@ def assert_staged_binary_is_drm():
 
 
 def build_deb_from_folder(version, binary_folder):
+    version = f"{version}+vaapi2"
     os.chdir('flutter')
     system2('mkdir -p tmpdeb/usr/bin/')
     system2('mkdir -p tmpdeb/usr/share/rustdesk')

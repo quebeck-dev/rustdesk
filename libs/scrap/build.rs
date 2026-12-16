@@ -249,6 +249,7 @@ fn main() {
     gen_vcpkg_package("aom", "aom_ffi.h", "aom_ffi.rs", "^(aom|AOM|OBU|AV1).*");
     gen_vcpkg_package("libyuv", "yuv_ffi.h", "yuv_ffi.rs", ".*");
     // ffmpeg();
+    build_linux_x11_vaapi(&target_os);
 
     if target_os == "ios" {
         // nothing
@@ -264,4 +265,59 @@ fn main() {
         // On UNIX we pray that X11 (with XCB) is available.
         println!("cargo:rustc-cfg=x11");
     }
+}
+
+fn build_linux_x11_vaapi(target_os: &str) {
+    if target_os != "linux" || env::var_os("CARGO_FEATURE_HWCODEC").is_none() {
+        return;
+    }
+
+    let c_file = Path::new("src/x11/vaapi.c");
+    let h_file = Path::new("src/x11/vaapi.h");
+    println!("cargo:rerun-if-changed={}", c_file.display());
+    println!("cargo:rerun-if-changed={}", h_file.display());
+
+    let mut include_paths: Vec<PathBuf> = Vec::new();
+    #[cfg(feature = "linux-pkg-config")]
+    if env::var("NO_PKG_CONFIG_libavcodec").as_deref() != Ok("1") {
+        if let Ok(lib) = pkg_config::Config::new()
+            .cargo_metadata(false)
+            .probe("libavcodec")
+        {
+            include_paths.extend(lib.include_paths);
+        }
+        if let Ok(lib) = pkg_config::Config::new()
+            .cargo_metadata(false)
+            .probe("libavutil")
+        {
+            include_paths.extend(lib.include_paths);
+        }
+    }
+
+    if include_paths.is_empty() {
+        let mut path = if let Ok(vcpkg_root) = env::var("VCPKG_INSTALLED_ROOT") {
+            PathBuf::from(vcpkg_root)
+        } else if let Ok(vcpkg_root) = env::var("VCPKG_ROOT") {
+            PathBuf::from(vcpkg_root).join("installed")
+        } else {
+            return;
+        };
+        let target_arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+            Ok("x86_64") => "x64",
+            Ok("x86") => "x86",
+            Ok("aarch64") => "arm64",
+            Ok("loongarch64") => "loongarch64",
+            _ => "arm",
+        };
+        path.push(format!("{}-linux", target_arch));
+        include_paths.push(path.join("include"));
+    }
+
+    let mut build = cc::Build::new();
+    build.file(c_file);
+    for inc in include_paths {
+        build.include(inc);
+    }
+    build.compile("scrap_x11_vaapi");
+    println!("cargo:rustc-link-lib=dl");
 }

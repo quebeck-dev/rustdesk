@@ -1,7 +1,18 @@
 use super::ffi::*;
 use super::Display;
 use hbb_common::libc;
+#[cfg(all(target_os = "linux", feature = "hwcodec"))]
+use std::cell::RefCell;
+#[cfg(all(target_os = "linux", feature = "hwcodec"))]
+use std::ffi::c_void;
 use std::{io, ptr, slice};
+
+#[cfg(all(target_os = "linux", feature = "hwcodec"))]
+enum VaapiState {
+    Uninit,
+    Unavailable,
+    Ready(super::vaapi::VaapiX11Capturer),
+}
 
 pub struct Capturer {
     display: Display,
@@ -11,6 +22,10 @@ pub struct Capturer {
 
     size: usize,
     saved_raw_data: Vec<u8>, // for faster compare and copy
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    vaapi: RefCell<VaapiState>,
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    output_texture: bool,
 }
 
 impl Capturer {
@@ -64,8 +79,50 @@ impl Capturer {
             buffer,
             size,
             saved_raw_data: Vec::new(),
+            #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+            vaapi: RefCell::new(VaapiState::Uninit),
+            #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+            output_texture: false,
         };
         Ok(c)
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    pub fn device(&self) -> crate::AdapterDevice {
+        let mut state = self.vaapi.borrow_mut();
+        if matches!(&*state, VaapiState::Uninit) {
+            *state = match super::vaapi::VaapiX11Capturer::new(
+                self.display.root(),
+                self.display.rect(),
+            ) {
+                Some(cap) => VaapiState::Ready(cap),
+                None => VaapiState::Unavailable,
+            };
+        }
+        match &*state {
+            VaapiState::Ready(cap) => crate::AdapterDevice {
+                device: cap.hw_device(),
+                ..Default::default()
+            },
+            _ => crate::AdapterDevice::default(),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    pub fn set_output_texture(&mut self, texture: bool) {
+        self.output_texture = texture;
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    pub fn frame_texture(&mut self) -> Option<io::Result<*mut c_void>> {
+        if !self.output_texture {
+            return None;
+        }
+        let mut state = self.vaapi.borrow_mut();
+        match &mut *state {
+            VaapiState::Ready(cap) => Some(cap.frame()),
+            _ => None,
+        }
     }
 
     pub fn display(&self) -> &Display {

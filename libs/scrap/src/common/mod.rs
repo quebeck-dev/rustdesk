@@ -139,11 +139,13 @@ pub trait TraitCapturer {
     #[cfg(windows)]
     fn set_gdi(&mut self) -> bool;
 
-    #[cfg(feature = "vram")]
-    fn device(&self) -> AdapterDevice;
+    #[cfg(any(feature = "vram", all(target_os = "linux", feature = "hwcodec")))]
+    fn device(&self) -> AdapterDevice {
+        AdapterDevice::default()
+    }
 
-    #[cfg(feature = "vram")]
-    fn set_output_texture(&mut self, texture: bool);
+    #[cfg(any(feature = "vram", all(target_os = "linux", feature = "hwcodec")))]
+    fn set_output_texture(&mut self, _texture: bool) {}
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -209,7 +211,7 @@ impl Frame<'_> {
 pub enum EncodeInput<'a> {
     YUV(&'a [u8]),
     Texture((*mut c_void, usize)),
-    #[cfg(all(windows, feature = "vram"))]
+    #[cfg(any(all(windows, feature = "vram"), all(target_os = "linux", feature = "hwcodec")))]
     Repeat,
 }
 

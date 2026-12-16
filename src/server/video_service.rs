@@ -690,7 +690,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             )?
         }
     };
-    #[cfg(feature = "vram")]
+    #[cfg(any(feature = "vram", all(target_os = "linux", feature = "hwcodec")))]
     c.set_output_texture(encoder.input_texture());
     #[cfg(target_os = "android")]
     if vs.source.is_monitor() {
@@ -852,6 +852,8 @@ fn run(vs: VideoService) -> ResultType<()> {
                                 } else {
                                     #[cfg(all(windows, feature = "vram"))]
                                     VRamEncoder::set_not_use(sp.name(), true);
+                                    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+                                    scrap::x11::vaapi::set_not_use(sp.name(), true);
                                     screenshot.restore_vram = true;
                                     SCREENSHOTS
                                         .lock()
@@ -1061,6 +1063,10 @@ impl Drop for Raii {
         if self.try_vram {
             VRamEncoder::set_not_use(self.name.clone(), false);
         }
+        #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+        if self.try_vram {
+            scrap::x11::vaapi::set_not_use(self.name.clone(), false);
+        }
         #[cfg(feature = "vram")]
         Encoder::update(scrap::codec::EncodingUpdate::Check);
         VIDEO_QOS.lock().unwrap().remove_display(&self.name);
@@ -1096,8 +1102,30 @@ fn setup_encoder(
     let codec_format = Encoder::negotiated_codec();
     let recorder = get_recorder(record_incoming, display_idx, source == VideoSource::Camera);
     let use_i444 = Encoder::use_i444(&encoder_cfg);
-    let encoder = Encoder::new(encoder_cfg.clone(), use_i444)?;
-    Ok((encoder, encoder_cfg, codec_format, use_i444, recorder))
+    match Encoder::new(encoder_cfg.clone(), use_i444) {
+        Ok(encoder) => Ok((encoder, encoder_cfg, codec_format, use_i444, recorder)),
+        #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+        Err(err) if matches!(encoder_cfg, EncoderCfg::VaapiVRAM(_)) => {
+            log::warn!(
+                "Failed to create VA-API GPU encoder: {err:?}, falling back to HwRamEncoder"
+            );
+            scrap::x11::vaapi::set_not_use(name.clone(), true);
+            let ram_cfg = get_encoder_config(
+                &c,
+                name,
+                quality,
+                client_record || record_incoming,
+                last_portable_service_running,
+                source,
+            );
+            Encoder::set_fallback(&ram_cfg);
+            let codec_format = Encoder::negotiated_codec();
+            let use_i444 = Encoder::use_i444(&ram_cfg);
+            let encoder = Encoder::new(ram_cfg.clone(), use_i444)?;
+            Ok((encoder, ram_cfg, codec_format, use_i444, recorder))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 fn get_encoder_config(
@@ -1130,6 +1158,22 @@ fn get_encoder_config(
                     feature,
                     keyframe_interval,
                 });
+            }
+            #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+            if _source == VideoSource::Monitor && is_x11() {
+                let dev = c.device();
+                if let Some(codec_name) =
+                    scrap::x11::vaapi::VaapiVramEncoder::try_get(&dev, negotiated_codec)
+                {
+                    return EncoderCfg::VaapiVRAM(scrap::x11::vaapi::VaapiVramEncoderConfig {
+                        device: dev.device,
+                        codec_name,
+                        width: c.width,
+                        height: c.height,
+                        quality,
+                        keyframe_interval,
+                    });
+                }
             }
             #[cfg(feature = "hwcodec")]
             if let Some(hw) = HwRamEncoder::try_get(negotiated_codec) {
@@ -1607,6 +1651,8 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 #[cfg(test)]
 mod tests {
     use super::refresh_allowed;
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    use scrap::TraitCapturer;
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {
@@ -1619,5 +1665,64 @@ mod tests {
         assert!(refresh_allowed(false, false, true));
         // Nothing fed yet: no warm-up to lose, and a refresh can restart a stalled capturer.
         assert!(refresh_allowed(true, false, false));
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    fn x11_vaapi_gpu_capture_and_encode_skips_system_ram() {
+        if std::env::var_os("DISPLAY").is_none() || !crate::platform::linux::is_x11() {
+            return;
+        }
+        let Ok(displays) = scrap::Display::all() else {
+            return;
+        };
+        let Some(display) = displays.into_iter().next() else {
+            return;
+        };
+        let mut capturer = match scrap::Capturer::new(display) {
+            Ok(c) => c,
+            Err(_) => return,
+        };
+        let dev = capturer.device();
+        if dev.device.is_null() {
+            return;
+        }
+        let cfg = scrap::codec::EncoderCfg::VaapiVRAM(scrap::x11::vaapi::VaapiVramEncoderConfig {
+            device: dev.device,
+            codec_name: "h264_vaapi".to_owned(),
+            width: capturer.width(),
+            height: capturer.height(),
+            quality: 1.0,
+            keyframe_interval: Some(60),
+        });
+        let mut encoder = scrap::codec::Encoder::new(cfg, false)
+            .expect("VaapiVRAM encoder should open when VA-API device is available");
+        assert!(encoder.input_texture());
+        assert!(!encoder.support_changing_quality());
+        assert!(encoder.bitrate() > 0);
+        capturer.set_output_texture(true);
+        let frame = capturer
+            .frame(std::time::Duration::from_millis(33))
+            .expect("GPU texture capture should succeed");
+        let mut yuv = Vec::new();
+        let mut mid = Vec::new();
+        let input = frame
+            .to(encoder.yuvfmt(), &mut yuv, &mut mid)
+            .expect("Frame::Texture should pass through without CPU conversion");
+        assert!(matches!(input, scrap::EncodeInput::Texture((_, 0))));
+        let vf = encoder
+            .encode_to_message(input, 0)
+            .expect("GPU texture encode should produce H264 frame");
+        assert!(matches!(
+            vf.union,
+            Some(base::message_proto::video_frame::Union::H264s(_))
+        ));
+        let repeat_vf = encoder
+            .encode_to_message(scrap::EncodeInput::Repeat, 33)
+            .expect("GPU repeat encode should produce H264 frame");
+        assert!(matches!(
+            repeat_vf.union,
+            Some(base::message_proto::video_frame::Union::H264s(_))
+        ));
     }
 }

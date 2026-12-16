@@ -111,7 +111,8 @@ pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
 // Empirical restart reconnect grace window.
 const RESTART_REMOTE_DEVICE_GRACE: Duration = Duration::from_secs(5 * 60);
-pub const VIDEO_QUEUE_SIZE: usize = 120;
+pub const VIDEO_QUEUE_SIZE: usize = 30;
+const MAX_SKIPPED_VIDEO_RENDERS: usize = 8;
 const MAX_DECODE_FAIL_COUNTER: usize = 3;
 
 pub const LOGIN_MSG_PASSWORD_EMPTY: &str = "Empty Password";
@@ -2692,18 +2693,30 @@ impl VideoHandler {
         pixelbuffer: &mut bool,
         chroma: &mut Option<Chroma>,
     ) -> ResultType<bool> {
+        self.handle_frame_with_render(vf, pixelbuffer, chroma, true)
+    }
+
+    #[inline]
+    pub fn handle_frame_with_render(
+        &mut self,
+        vf: VideoFrame,
+        pixelbuffer: &mut bool,
+        chroma: &mut Option<Chroma>,
+        render: bool,
+    ) -> ResultType<bool> {
         let format = CodecFormat::from(&vf);
         if format != self.decoder.format() {
             self.reset(Some(format));
         }
         match &vf.union {
             Some(frame) => {
-                let res = self.decoder.handle_video_frame(
+                let res = self.decoder.handle_video_frame_ex(
                     frame,
                     &mut self.rgb,
                     &mut self.texture,
                     pixelbuffer,
                     chroma,
+                    render,
                 );
                 if res.as_ref().is_ok_and(|x| *x) {
                     self.fail_counter = 0;
@@ -3988,6 +4001,17 @@ pub enum MediaData {
 
 pub type MediaSender = mpsc::Sender<MediaData>;
 
+#[inline]
+fn should_render_video_frame(has_backlog: bool, skipped_renders: &mut usize) -> bool {
+    if !has_backlog || *skipped_renders >= MAX_SKIPPED_VIDEO_RENDERS {
+        *skipped_renders = 0;
+        true
+    } else {
+        *skipped_renders += 1;
+        false
+    }
+}
+
 /// Start video thread.
 ///
 /// # Arguments
@@ -4018,6 +4042,8 @@ pub fn start_video_thread<F, T>(
         let mut count = 0;
         let mut duration = std::time::Duration::ZERO;
         let mut skip_beginning = 0;
+        let mut skipped_renders = 0usize;
+        let mut first_rendered = false;
         loop {
             if let Ok(data) = video_receiver.recv() {
                 match data {
@@ -4042,6 +4068,13 @@ pub fn start_video_thread<F, T>(
                                 continue;
                             }
                         };
+                        let has_backlog = !video_queue.read().unwrap().is_empty();
+                        let render = if !first_rendered {
+                            skipped_renders = 0;
+                            true
+                        } else {
+                            should_render_video_frame(has_backlog, &mut skipped_renders)
+                        };
                         let display = vf.display as usize;
                         let start = std::time::Instant::now();
                         let format = CodecFormat::from(&vf);
@@ -4059,30 +4092,38 @@ pub fn start_video_thread<F, T>(
                             let mut pixelbuffer = true;
                             let mut tmp_chroma = None;
                             let format_changed = handler.decoder.format() != format;
-                            match handler.handle_frame(vf, &mut pixelbuffer, &mut tmp_chroma) {
+                            match handler.handle_frame_with_render(
+                                vf,
+                                &mut pixelbuffer,
+                                &mut tmp_chroma,
+                                render,
+                            ) {
                                 Ok(true) => {
-                                    video_callback(
-                                        display,
-                                        &mut handler.rgb,
-                                        handler.texture.texture,
-                                        pixelbuffer,
-                                    );
+                                    if render {
+                                        first_rendered = true;
+                                        video_callback(
+                                            display,
+                                            &mut handler.rgb,
+                                            handler.texture.texture,
+                                            pixelbuffer,
+                                        );
+
+                                        // fps calculation
+                                        fps_calculate(
+                                            &mut skip_beginning,
+                                            &fps,
+                                            format_changed,
+                                            start.elapsed(),
+                                            &mut count,
+                                            &mut duration,
+                                        );
+                                    }
 
                                     // chroma
                                     if tmp_chroma.is_some() && last_chroma != tmp_chroma {
                                         last_chroma = tmp_chroma;
                                         *chroma.write().unwrap() = tmp_chroma;
                                     }
-
-                                    // fps calculation
-                                    fps_calculate(
-                                        &mut skip_beginning,
-                                        &fps,
-                                        format_changed,
-                                        start.elapsed(),
-                                        &mut count,
-                                        &mut duration,
-                                    );
                                 }
                                 Err(e) => {
                                     // This is a simple workaround.
@@ -5989,5 +6030,72 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+
+    #[test]
+    fn test_video_queue_catchup_skips_render_until_caught_up_or_capped() {
+        assert_eq!(VIDEO_QUEUE_SIZE, 30);
+        let mut skipped = 0;
+        assert!(should_render_video_frame(false, &mut skipped));
+        assert_eq!(skipped, 0);
+
+        for i in 1..=MAX_SKIPPED_VIDEO_RENDERS {
+            assert!(!should_render_video_frame(true, &mut skipped));
+            assert_eq!(skipped, i);
+        }
+        // Cap reached: render one frame even if backlog continues, resetting counter.
+        assert!(should_render_video_frame(true, &mut skipped));
+        assert_eq!(skipped, 0);
+
+        assert!(!should_render_video_frame(true, &mut skipped));
+        assert_eq!(skipped, 1);
+        assert!(should_render_video_frame(false, &mut skipped));
+        assert_eq!(skipped, 0);
+    }
+
+    #[test]
+    fn test_handle_frame_with_render_false_decodes_without_rgb_conversion() {
+        use scrap::{
+            codec::{Encoder, EncoderCfg},
+            vpxcodec::{VpxEncoderConfig, VpxVideoCodecId},
+            EncodeInput,
+        };
+
+        let (w, h) = (64usize, 64usize);
+        let mut encoder = Encoder::new(
+            EncoderCfg::VPX(VpxEncoderConfig {
+                width: w as _,
+                height: h as _,
+                quality: 1.0,
+                codec: VpxVideoCodecId::VP9,
+                keyframe_interval: None,
+            }),
+            false,
+        )
+        .expect("VP9 encoder should initialize");
+        let yuv_fmt = encoder.yuvfmt();
+        let mut yuv = vec![0u8; yuv_fmt.h * yuv_fmt.stride[0] * 2];
+        let vf1 = encoder
+            .encode_to_message(EncodeInput::YUV(&yuv), 0)
+            .expect("first VP9 frame should encode");
+        yuv.fill(80);
+        let vf2 = encoder
+            .encode_to_message(EncodeInput::YUV(&yuv), 33)
+            .expect("second VP9 frame should encode");
+
+        let mut handler = VideoHandler::new(CodecFormat::VP9, 0);
+        let mut pixelbuffer = true;
+        let mut chroma = None;
+        assert!(handler
+            .handle_frame_with_render(vf1, &mut pixelbuffer, &mut chroma, false)
+            .expect("decode-only first frame should succeed"));
+        assert!(handler.rgb.raw.is_empty());
+        assert_eq!(handler.fail_counter, 0);
+
+        assert!(handler
+            .handle_frame_with_render(vf2, &mut pixelbuffer, &mut chroma, true)
+            .expect("rendered follow-up delta frame should succeed"));
+        assert!(!handler.rgb.raw.is_empty());
+        assert_eq!(handler.fail_counter, 0);
     }
 }

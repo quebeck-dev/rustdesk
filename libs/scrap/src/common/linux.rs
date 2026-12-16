@@ -43,6 +43,21 @@ impl TraitCapturer for Capturer {
             Capturer::WAYLAND(d) => d.frame(timeout),
         }
     }
+
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    fn device(&self) -> crate::AdapterDevice {
+        match self {
+            Capturer::X11(d) => d.device(),
+            Capturer::WAYLAND(_) => Default::default(),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "hwcodec"))]
+    fn set_output_texture(&mut self, texture: bool) {
+        if let Capturer::X11(d) = self {
+            d.set_output_texture(texture);
+        }
+    }
 }
 
 pub enum Display {
