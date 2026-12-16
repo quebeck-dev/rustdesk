@@ -378,7 +378,7 @@ class _DesktopTabState extends State<DesktopTab>
   }
 
   void _scheduleMaximizeSync() {
-    if (isMainWindow || kWindowId == null) return;
+    if (!mounted || isMainWindow || kWindowId == null) return;
     _maximizeSyncTimer?.cancel();
     _maximizeSyncTimer = Timer(const Duration(milliseconds: 150), () {
       if (!mounted || stateGlobal.fullscreen.isTrue) return;
