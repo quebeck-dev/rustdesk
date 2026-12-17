@@ -1,3 +1,35 @@
+# RustDesk Custom Fork (`quebeck-dev/rustdesk`)
+
+> [!NOTE]
+> This is a custom fork of [rustdesk/rustdesk](https://github.com/rustdesk/rustdesk) focused on **Linux X11 VA-API zero-copy GPU capture/encode**, **lower viewer/network latency**, and **desktop title-bar / auto-maximize ergonomics**. It is regularly rebased onto upstream `rustdesk/rustdesk`.
+
+### What's changed compared to upstream RustDesk
+
+1. **Linux X11 + VA-API Direct GPU Capture & Encode** (`vaapi2` & `vaapi-network-latency`)
+   - Captures X11 displays directly into GPU memory using **DRI3 + XDamage**, converts RGB to NV12 on the GPU via **VA-API VPP**, and encodes with `h264_vaapi` / `hevc_vaapi` — skipping uncompressed system-RAM frame copies.
+   - Automatically falls back to standard XShm / `HwRamEncoder` when DRI3 or VA-API is unavailable.
+2. **Viewer Video Queue Catch-Up** (Windows & Linux — `vaapi2` & `vaapi-network-latency`)
+   - Caps the viewer video queue at **30 frames** (down from 120) and skips intermediate YUV-to-RGBA / UI renders while a backlog is draining (continuing to decode reference frames), reducing desktop and A/V lag.
+3. **Desktop UI: Title Bar & Auto-Maximize Controls** (Windows & Linux — `vaapi2` & `vaapi-network-latency`)
+   - Adds a **Hide/Show title bar** button on the floating remote toolbar, a **Show title bar** toggle in the Display menu, and a bindable **Toggle Title Bar** keyboard shortcut.
+   - Adds two Settings → General options: **Maximize window when hiding title bar** and **Hide title bar and maximize on connect**.
+   - Preserves frameless Linux window resizing and keeps maximize state synced across focus/restore events.
+4. **Experimental Network Latency & Bitrate Control** (`vaapi-network-latency` branch only)
+   - **In-place VA-API ABR**: dynamically updates `VAEncMiscParameterTypeRateControl` / HRD parameters on the fly without forcing IDR keyframe resets (with a Peak-VBR cap and cooldown-gated reopen fallback).
+   - **Linux host TCP Send-Q backpressure**: reads kernel `TCP_INFO` (`tcpi_notsent_bytes` & `tcpi_delivery_rate`) and briefly defers new frame capture/encode when the send queue exceeds the low-latency budget.
+
+### Branches & Prebuilt Downloads
+
+Linux x64 (`.deb`) and Windows x64 (`.exe` / `.msi`) builds are automatically tested (Flutter/Dart + Rust test suites) and published via [GitHub Actions](https://github.com/quebeck-dev/rustdesk/actions/workflows/build-win-linux.yml):
+
+| Branch | Contents | Downloads |
+| --- | --- | --- |
+| [`vaapi2`](https://github.com/quebeck-dev/rustdesk/tree/vaapi2) | **Recommended** — X11 VA-API GPU capture/encode, viewer queue catch-up, desktop title-bar/auto-maximize UI | [Releases (`build-vaapi2`)](https://github.com/quebeck-dev/rustdesk/releases/tag/build-vaapi2) |
+| [`vaapi-network-latency`](https://github.com/quebeck-dev/rustdesk/tree/vaapi-network-latency) | Everything in `vaapi2` + experimental in-place VA-API ABR and Linux TCP Send-Q backpressure | [Releases (`build-vaapi-network-latency`)](https://github.com/quebeck-dev/rustdesk/releases/tag/build-vaapi-network-latency) |
+| [`master`](https://github.com/quebeck-dev/rustdesk/tree/master) | Clean mirror of upstream `rustdesk/rustdesk` | — |
+
+---
+
 <p align="center">
   <img src="res/logo-header.svg" alt="RustDesk - Your remote desktop"><br>
   <a href="#raw-steps-to-build">Build</a> •
