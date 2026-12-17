@@ -370,7 +370,7 @@ impl Drop for VaapiVramEncoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{common::x11::Display, TraitCapturer};
+    use crate::{Capturer, Display, TraitCapturer};
 
     #[test]
     fn try_get_rejects_null_device() {
@@ -388,7 +388,7 @@ mod tests {
         let Some(display) = displays.into_iter().next() else {
             return;
         };
-        let mut capturer = match crate::common::x11::Capturer::new(display) {
+        let mut capturer = match Capturer::new(display) {
             Ok(c) => c,
             Err(_) => return,
         };
