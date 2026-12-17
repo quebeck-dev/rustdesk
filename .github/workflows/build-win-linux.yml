@@ -373,7 +373,8 @@ jobs:
             libxdo-dev \
             libxfixes-dev \
             llvm-dev \
-            pkg-config
+            pkg-config \
+            xvfb
           if ! $VCPKG_ROOT/vcpkg \
             install \
             --triplet x64-linux \
@@ -390,7 +391,7 @@ jobs:
 
       - name: Run Rust tests (Linux release features)
         shell: bash
-        run: cargo test --locked --lib --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake
+        run: xvfb-run -a cargo test --locked --lib --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake
 
       - name: Run Rust tests (Linux scrap & core crates)
         shell: bash
