@@ -2919,10 +2919,7 @@ mod desktop {
                 return String::new();
             }
 
-            match Command::new(CMD_LOGINCTL.as_str())
-                .args(["show-session", "-p", "Display", session])
-                .output()
-            {
+            match run_loginctl(Some(vec!["show-session", "-p", "Display", session])) {
                 Ok(output) if output.status.success() => String::from_utf8_lossy(&output.stdout)
                     .trim()
                     .strip_prefix("Display=")
