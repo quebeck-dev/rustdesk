@@ -2622,10 +2622,11 @@ class __PrinterState extends State<_Printer> {
   }
 }
 
-const _kForkBranch = 'vaapi2';
+const _kForkBranch = 'vaapi2-loginctl-cache';
 const _kForkUrl = 'https://github.com/quebeck-dev/rustdesk/tree/$_kForkBranch';
 const _kForkChanges = <String>[
   'Linux X11 + VA-API direct GPU capture & encode (DRI3/XDamage -> VPP -> h264/hevc_vaapi)',
+  'Linux loginctl 5s TTL memoization (RUSTDESK_SESSION_POLL_TTL_MS)',
   'Viewer video queue catch-up (30-frame cap + render-skip on backlog)',
   'Desktop UI: Toggle title bar shortcut/button & auto-maximize options',
 ];

@@ -14,7 +14,9 @@
    - Adds a **Hide/Show title bar** button on the floating remote toolbar, a **Show title bar** toggle in the Display menu, and a bindable **Toggle Title Bar** keyboard shortcut.
    - Adds two Settings → General options: **Maximize window when hiding title bar** and **Hide title bar and maximize on connect**.
    - Preserves frameless Linux window resizing and keeps maximize state synced across focus/restore events.
-4. **Experimental Network Latency & Bitrate Control** (`vaapi-network-latency` branch only)
+4. **Linux `loginctl` TTL Memoization** (`vaapi2-loginctl-cache` branch)
+   - Caches successful `loginctl` subprocess outputs for 5 seconds (configurable via `RUSTDESK_SESSION_POLL_TTL_MS`, set `0` to disable; errors are never cached) and routes `Desktop::get_display_from_session` through the shared cache, avoiding high `systemd-logind` CPU usage on hosts (such as closed-lid laptops) where repeated session/display lookups stall.
+5. **Experimental Network Latency & Bitrate Control** (`vaapi-network-latency` branch only)
    - **In-place VA-API ABR**: dynamically updates `VAEncMiscParameterTypeRateControl` / HRD parameters on the fly without forcing IDR keyframe resets (with a Peak-VBR cap and cooldown-gated reopen fallback).
    - **Linux host TCP Send-Q backpressure**: reads kernel `TCP_INFO` (`tcpi_notsent_bytes` & `tcpi_delivery_rate`) and briefly defers new frame capture/encode when the send queue exceeds the low-latency budget.
 
@@ -25,6 +27,7 @@ Linux x64 (`.deb`) and Windows x64 (`.exe` / `.msi`) builds are automatically te
 | Branch | Contents | Downloads |
 | --- | --- | --- |
 | [`vaapi2`](https://github.com/quebeck-dev/rustdesk/tree/vaapi2) | **Recommended** — X11 VA-API GPU capture/encode, viewer queue catch-up, desktop title-bar/auto-maximize UI | [Releases (`build-vaapi2`)](https://github.com/quebeck-dev/rustdesk/releases/tag/build-vaapi2) |
+| [`vaapi2-loginctl-cache`](https://github.com/quebeck-dev/rustdesk/tree/vaapi2-loginctl-cache) | Everything in `vaapi2` + 5s `loginctl` TTL memoization to cut `systemd-logind` CPU usage | [Releases (`build-vaapi2-loginctl-cache`)](https://github.com/quebeck-dev/rustdesk/releases/tag/build-vaapi2-loginctl-cache) |
 | [`vaapi-network-latency`](https://github.com/quebeck-dev/rustdesk/tree/vaapi-network-latency) | Everything in `vaapi2` + experimental in-place VA-API ABR and Linux TCP Send-Q backpressure | [Releases (`build-vaapi-network-latency`)](https://github.com/quebeck-dev/rustdesk/releases/tag/build-vaapi-network-latency) |
 | [`master`](https://github.com/quebeck-dev/rustdesk/tree/master) | Clean mirror of upstream `rustdesk/rustdesk` | — |
 

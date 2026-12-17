@@ -4,8 +4,11 @@ use hbb_common::ResultType;
 pub use hbb_common::sh::{run_cmds_trim_newline, CMD_LOGINCTL, CMD_PS, CMD_SH};
 use std::{
     collections::HashMap,
+    os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::Command,
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 use users::{get_current_uid, get_user_by_uid, os::unix::UserExt};
 
@@ -253,7 +256,66 @@ pub fn run_cmds(cmds: &str) -> ResultType<String> {
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
-fn run_loginctl(args: Option<Vec<&str>>) -> std::io::Result<std::process::Output> {
+/// TTL memoization for `loginctl` subprocess calls.
+///
+/// On a single-seat host the video refresh loop re-resolves session/display
+/// state many times per second (`get_display_server()`, `is_active()`,
+/// `is_session_locked()`, `Desktop::refresh()`). Each call forks `loginctl`,
+/// which queries systemd-logind; with a laptop lid shut each lookup can stall
+/// for hundreds of milliseconds and burn ~20% `systemd-logind` CPU.
+/// Set `RUSTDESK_SESSION_POLL_TTL_MS=0` to disable (stock behavior). Errors are
+/// never cached so transient failures retry immediately.
+fn session_poll_ttl_ms() -> u64 {
+    std::env::var("RUSTDESK_SESSION_POLL_TTL_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(5000)
+}
+
+fn cache_entry_fresh(cached_at: Instant, now: Instant, ttl_ms: u64) -> bool {
+    ttl_ms > 0 && now.duration_since(cached_at) < Duration::from_millis(ttl_ms)
+}
+
+lazy_static::lazy_static! {
+    static ref LOGINCTL_CACHE: Mutex<HashMap<String, (Instant, Vec<u8>, Vec<u8>)>> =
+        Mutex::new(HashMap::new());
+}
+
+pub fn run_loginctl(args: Option<Vec<&str>>) -> std::io::Result<std::process::Output> {
+    let key = args.as_ref().map(|a| a.join(" ")).unwrap_or_default();
+    let ttl_ms = session_poll_ttl_ms();
+    if ttl_ms > 0 {
+        if let Ok(cache) = LOGINCTL_CACHE.lock() {
+            if let Some((at, out, err)) = cache.get(&key) {
+                if cache_entry_fresh(*at, Instant::now(), ttl_ms) {
+                    return Ok(std::process::Output {
+                        status: std::process::ExitStatus::from_raw(0),
+                        stdout: out.clone(),
+                        stderr: err.clone(),
+                    });
+                }
+            }
+        }
+    }
+    let output = run_loginctl_uncached(args)?;
+    if ttl_ms > 0 && output.status.success() {
+        if let Ok(mut cache) = LOGINCTL_CACHE.lock() {
+            if cache.contains_key(&key) || cache.len() < 64 {
+                cache.insert(
+                    key,
+                    (
+                        Instant::now(),
+                        output.stdout.clone(),
+                        output.stderr.clone(),
+                    ),
+                );
+            }
+        }
+    }
+    Ok(output)
+}
+
+fn run_loginctl_uncached(args: Option<Vec<&str>>) -> std::io::Result<std::process::Output> {
     if std::env::var("FLATPAK_ID").is_ok() {
         let mut l_args = CMD_LOGINCTL.to_string();
         if let Some(a) = args.as_ref() {
@@ -558,5 +620,22 @@ mod tests {
         assert_eq!(shell_quote("`id`"), "'`id`'");
         assert_eq!(shell_quote("a && b"), "'a && b'");
         assert_eq!(shell_quote("a | b"), "'a | b'");
+    }
+
+    #[test]
+    fn test_session_poll_cache_freshness() {
+        let t0 = Instant::now();
+        assert!(cache_entry_fresh(t0, t0, 5000));
+        assert!(cache_entry_fresh(
+            t0,
+            t0 + Duration::from_millis(4999),
+            5000
+        ));
+        assert!(!cache_entry_fresh(
+            t0,
+            t0 + Duration::from_millis(5000),
+            5000
+        ));
+        assert!(!cache_entry_fresh(t0, t0 + Duration::from_millis(1), 0));
     }
 }
