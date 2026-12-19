@@ -16,6 +16,7 @@ on:
   push:
     branches:
       - vaapi2
+      - vaapi2-loginctl-cache
       - vaapi-network-latency
     paths-ignore:
       - "docs/**"
@@ -391,7 +392,7 @@ jobs:
 
       - name: Run Rust tests (Linux release features)
         shell: bash
-        run: xvfb-run -a cargo test --locked --lib --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake
+        run: xvfb-run -a cargo test --locked --lib --features hwcodec,flutter,unix-file-copy-paste,drm,drm-wake -- --test-threads=1
 
       - name: Run Rust tests (Linux scrap & core crates)
         shell: bash
@@ -399,7 +400,7 @@ jobs:
           cargo test --locked -p scrap --features hwcodec,drm
           cargo test --locked -p clipboard --features unix-file-copy-paste
           cargo test --locked -p base
-          cargo test --locked -p hbb_common
+          cargo test --locked -p hbb_common -- --test-threads=1
           cargo clean
 
       - name: Build libdrmtap
