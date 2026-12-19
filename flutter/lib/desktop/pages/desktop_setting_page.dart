@@ -2622,6 +2622,14 @@ class __PrinterState extends State<_Printer> {
   }
 }
 
+const _kForkBranch = 'vaapi2';
+const _kForkUrl = 'https://github.com/quebeck-dev/rustdesk/tree/$_kForkBranch';
+const _kForkChanges = <String>[
+  'Linux X11 + VA-API direct GPU capture & encode (DRI3/XDamage -> VPP -> h264/hevc_vaapi)',
+  'Viewer video queue catch-up (30-frame cap + render-skip on backlog)',
+  'Desktop UI: Toggle title bar shortcut/button & auto-maximize options',
+];
+
 class _About extends StatefulWidget {
   const _About({Key? key}) : super(key: key);
 
@@ -2668,6 +2676,22 @@ class _AboutState extends State<_About> {
               SelectionArea(
                   child: Text('${translate('Build Date')}: $buildDate')
                       .marginSymmetric(vertical: 4.0)),
+              SelectionArea(
+                  child: const Text(
+                          'Custom Fork: quebeck-dev/rustdesk ($_kForkBranch)')
+                      .marginSymmetric(vertical: 4.0)),
+              InkWell(
+                  onTap: () {
+                    launchUrlString(_kForkUrl);
+                  },
+                  child: const Text(
+                    'Source: $_kForkUrl',
+                    style: linkStyle,
+                  ).marginSymmetric(vertical: 4.0)),
+              SelectionArea(
+                  child: Text(
+                'Modifications:\n${_kForkChanges.map((c) => '• $c').join('\n')}',
+              ).marginSymmetric(vertical: 4.0)),
               if (!isWeb)
                 SelectionArea(
                     child: Text('${translate('Fingerprint')}: $fingerprint')
