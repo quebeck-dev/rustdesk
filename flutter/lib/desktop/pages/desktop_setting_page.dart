@@ -2626,7 +2626,7 @@ const _kForkBranch = 'vaapi2';
 const _kForkUrl = 'https://github.com/quebeck-dev/rustdesk/tree/$_kForkBranch';
 const _kForkChanges = <String>[
   'Linux X11 + VA-API direct GPU capture & encode (DRI3/XDamage -> VPP -> h264/hevc_vaapi)',
-  'Viewer video queue catch-up (30-frame cap + render-skip on backlog)',
+  'Viewer A/V catch-up (30-frame video queue + render-skip, 500ms audio cap + 80ms trim)',
   'Desktop UI: Toggle title bar shortcut/button & auto-maximize options',
 ];
 
