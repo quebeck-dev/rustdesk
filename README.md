@@ -10,7 +10,9 @@
    - Automatically falls back to standard XShm / `HwRamEncoder` when DRI3 or VA-API is unavailable.
 2. **Viewer A/V Queue Catch-Up** (Windows & Linux — `vaapi2` & `vaapi-network-latency`)
    - **Video**: caps the viewer video queue at **30 frames** (down from 120) and skips intermediate YUV-to-RGBA / UI renders while a backlog is draining (continuing to decode reference frames).
-   - **Audio** (Windows/macOS): lowers the PCM ring-buffer cap from **3,000 ms to 500 ms** and trims sustained standing backlog (>= 140 ms over a 1.5 s window) back down to **80 ms** with 5 ms de-click transitions, preventing A/V drift and lingering audio on pause.
+   - **Audio** (Windows/macOS & Linux):
+     - **Windows/macOS**: lowers the PCM ring-buffer cap from **3,000 ms to 500 ms** and trims sustained standing backlog (>= 140 ms over a 1.5 s window) back down to **80 ms** with 5 ms de-click transitions.
+     - **Linux**: configures low-latency PulseAudio/PipeWire `BufferAttr` (80 ms target / 250 ms max playback; 10 ms record `fragsize`), bounds the viewer audio receive queue, and skips excess PCM writes when PulseAudio latency stays >= 180 ms over a 1.5 s window.
 3. **Desktop UI: Title Bar & Auto-Maximize Controls** (Windows & Linux — `vaapi2` & `vaapi-network-latency`)
    - Adds a **Hide/Show title bar** button on the floating remote toolbar, a **Show title bar** toggle in the Display menu, and a bindable **Toggle Title Bar** keyboard shortcut.
    - Adds two Settings → General options: **Maximize window when hiding title bar** and **Hide title bar and maximize on connect**.

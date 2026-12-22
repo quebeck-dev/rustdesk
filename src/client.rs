@@ -135,12 +135,20 @@ pub const SCRAP_X11_REF_URL: &str = "https://rustdesk.com/docs/en/manual/linux/#
 
 #[cfg(not(target_os = "linux"))]
 pub const AUDIO_BUFFER_MS: usize = 500;
-#[cfg(not(target_os = "linux"))]
 const AUDIO_SHRINK_INTERVAL_MS: u64 = 1500;
 #[cfg(any(not(target_os = "linux"), test))]
 const AUDIO_SHRINK_THRESHOLD_MS: usize = 140;
-#[cfg(any(not(target_os = "linux"), test))]
 const AUDIO_TARGET_BUFFER_MS: usize = 80;
+#[cfg(target_os = "linux")]
+const LINUX_AUDIO_MAX_BUFFER_MS: usize = 250;
+#[cfg(target_os = "linux")]
+const LINUX_AUDIO_LATENCY_POLL_MS: u64 = 250;
+#[cfg(any(target_os = "linux", test))]
+const LINUX_AUDIO_LATENCY_THRESHOLD_MS: u64 = 180;
+#[cfg(any(target_os = "linux", test))]
+const LINUX_AUDIO_MAX_QUEUED_FRAMES: usize = 12;
+#[cfg(any(target_os = "linux", test))]
+const LINUX_AUDIO_KEEP_QUEUED_FRAMES: usize = 4;
 
 #[cfg(feature = "flutter")]
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2147,11 +2155,22 @@ impl ClientClipboardHandler {
 }
 
 /// Audio handler for the [`Client`].
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct LinuxAudioCatchup {
+    last_poll: Option<std::time::Instant>,
+    window_start: Option<std::time::Instant>,
+    min_latency_ms: Option<u64>,
+    skip_samples_remaining: usize,
+}
+
 #[derive(Default)]
 pub struct AudioHandler {
     audio_decoder: Option<(AudioDecoder, Vec<f32>)>,
     #[cfg(target_os = "linux")]
     simple: Option<psimple::Simple>,
+    #[cfg(target_os = "linux")]
+    linux_catchup: LinuxAudioCatchup,
     #[cfg(not(target_os = "linux"))]
     audio_buffer: AudioBuffer,
     #[cfg(not(target_os = "linux"))]
@@ -2214,6 +2233,47 @@ fn prepare_decoded_audio(
         );
     }
     Ok(output)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn compute_linux_audio_skip_samples(
+    min_latency_ms: u64,
+    sample_rate: u32,
+    channels: u16,
+) -> usize {
+    if sample_rate == 0 || channels == 0 || min_latency_ms < LINUX_AUDIO_LATENCY_THRESHOLD_MS {
+        return 0;
+    }
+    let excess_ms = min_latency_ms.saturating_sub(AUDIO_TARGET_BUFFER_MS as u64);
+    let frames = (sample_rate as u64 * excess_ms / 1000) as usize;
+    frames.saturating_mul(channels as usize)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn trim_queued_audio_frames(
+    queue: &mut std::collections::VecDeque<MediaData>,
+    max_frames: usize,
+    keep_frames: usize,
+) -> usize {
+    let frame_count = queue
+        .iter()
+        .filter(|item| matches!(item, MediaData::AudioFrame(_)))
+        .count();
+    if frame_count <= max_frames {
+        return 0;
+    }
+    let mut to_drop = frame_count.saturating_sub(keep_frames);
+    let mut dropped = 0;
+    queue.retain(|item| {
+        if to_drop > 0 && matches!(item, MediaData::AudioFrame(_)) {
+            to_drop -= 1;
+            dropped += 1;
+            false
+        } else {
+            true
+        }
+    });
+    dropped
 }
 
 #[cfg(any(not(target_os = "linux"), test))]
@@ -2367,6 +2427,19 @@ impl AudioHandler {
             bail!("Invalid audio format");
         }
 
+        let frame_bytes = (format0.channels.max(1) as usize) * std::mem::size_of::<f32>();
+        let tlength = ((format0.sample_rate as usize * AUDIO_TARGET_BUFFER_MS / 1000).max(1)
+            * frame_bytes) as u32;
+        let maxlength = ((format0.sample_rate as usize * LINUX_AUDIO_MAX_BUFFER_MS / 1000).max(1)
+            * frame_bytes)
+            .max(tlength as usize * 2) as u32;
+        let attr = pulse::def::BufferAttr {
+            maxlength,
+            tlength,
+            prebuf: u32::MAX,
+            minreq: u32::MAX,
+            fragsize: u32::MAX,
+        };
         self.simple = Some(Simple::new(
             None,                   // Use the default server
             &crate::get_app_name(), // Our application’s name
@@ -2375,8 +2448,9 @@ impl AudioHandler {
             "playback",             // Description of our stream
             &spec,                  // Our sample format
             None,                   // Use default channel map
-            None,                   // Use default buffering attributes
+            Some(&attr),            // Low-latency playback buffering attributes
         )?);
+        self.linux_catchup = LinuxAudioCatchup::default();
         self.sample_rate = (format0.sample_rate, format0.sample_rate);
         Ok(())
     }
@@ -2557,9 +2631,78 @@ impl AudioHandler {
             }
             #[cfg(target_os = "linux")]
             {
-                let data_u8 =
-                    unsafe { std::slice::from_raw_parts::<u8>(buffer.as_ptr() as _, n * 4) };
-                self.simple.as_mut().map(|x| x.write(data_u8));
+                let channels = usize::from(self.channels.max(1));
+                let mut start = 0;
+                if self.linux_catchup.skip_samples_remaining > 0 {
+                    let skip = self.linux_catchup.skip_samples_remaining.min(n);
+                    let skip_aligned = skip - (skip % channels);
+                    self.linux_catchup.skip_samples_remaining = self
+                        .linux_catchup
+                        .skip_samples_remaining
+                        .saturating_sub(skip_aligned);
+                    start = skip_aligned;
+                    if start >= n {
+                        return;
+                    }
+                    if skip_aligned == 0 {
+                        self.linux_catchup.skip_samples_remaining = 0;
+                    }
+                }
+                let slice = &buffer[start..n];
+                let data_u8 = unsafe {
+                    std::slice::from_raw_parts::<u8>(slice.as_ptr() as _, slice.len() * 4)
+                };
+                if let Some(simple) = self.simple.as_mut() {
+                    let _ = simple.write(data_u8);
+                    let now = std::time::Instant::now();
+                    let should_poll = self.linux_catchup.last_poll.map_or(true, |t| {
+                        now.duration_since(t)
+                            >= std::time::Duration::from_millis(LINUX_AUDIO_LATENCY_POLL_MS)
+                    });
+                    if should_poll {
+                        self.linux_catchup.last_poll = Some(now);
+                        if let Ok(lat) = simple.get_latency() {
+                            let lat_ms = lat.0 / 1000;
+                            self.linux_catchup.min_latency_ms = Some(
+                                self.linux_catchup
+                                    .min_latency_ms
+                                    .map_or(lat_ms, |m| m.min(lat_ms)),
+                            );
+                            match self.linux_catchup.window_start {
+                                None => {
+                                    self.linux_catchup.window_start = Some(now);
+                                }
+                                Some(ws)
+                                    if now.duration_since(ws)
+                                        >= std::time::Duration::from_millis(
+                                            AUDIO_SHRINK_INTERVAL_MS,
+                                        ) =>
+                                {
+                                    let min_ms = self
+                                        .linux_catchup
+                                        .min_latency_ms
+                                        .take()
+                                        .unwrap_or(lat_ms);
+                                    self.linux_catchup.window_start = Some(now);
+                                    let skip_samples = compute_linux_audio_skip_samples(
+                                        min_ms,
+                                        self.sample_rate.0,
+                                        self.channels,
+                                    );
+                                    if skip_samples > 0 {
+                                        self.linux_catchup.skip_samples_remaining = skip_samples;
+                                        hbb_common::throttled_log!(
+                                            std::time::Duration::from_secs(5),
+                                            debug,
+                                            "Linux PulseAudio catch-up: scheduling skip of {skip_samples} samples (min_latency={min_ms}ms, cur_latency={lat_ms}ms)",
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
             }
         });
     }
@@ -4202,6 +4345,46 @@ pub fn start_audio_thread() -> MediaSender {
     let (audio_sender, audio_receiver) = mpsc::channel::<MediaData>();
     std::thread::spawn(move || {
         let mut audio_handler = AudioHandler::default();
+        #[cfg(target_os = "linux")]
+        {
+            let mut pending = std::collections::VecDeque::new();
+            loop {
+                if pending.is_empty() {
+                    match audio_receiver.recv() {
+                        Ok(data) => pending.push_back(data),
+                        Err(_) => break,
+                    }
+                }
+                while let Ok(data) = audio_receiver.try_recv() {
+                    pending.push_back(data);
+                }
+                let dropped = trim_queued_audio_frames(
+                    &mut pending,
+                    LINUX_AUDIO_MAX_QUEUED_FRAMES,
+                    LINUX_AUDIO_KEEP_QUEUED_FRAMES,
+                );
+                if dropped > 0 {
+                    hbb_common::throttled_log!(
+                        std::time::Duration::from_secs(5),
+                        debug,
+                        "Linux audio queue catch-up: dropped {dropped} stale audio frames",
+                    );
+                }
+                if let Some(data) = pending.pop_front() {
+                    match data {
+                        MediaData::AudioFrame(af) => {
+                            audio_handler.handle_frame(*af);
+                        }
+                        MediaData::AudioFormat(f) => {
+                            log::debug!("recved audio format, sample rate={}", f.sample_rate);
+                            audio_handler.handle_format(f);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         loop {
             #[cfg(target_os = "windows")]
             let received = audio_handler.receive_audio(&audio_receiver);
@@ -6145,5 +6328,69 @@ mod kx_tests {
         let occupied = buf.append_pcm2(&burst);
         assert_eq!(occupied, cap);
         assert_eq!(buf.3.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_linux_audio_latency_skip_ignores_normal_latency_and_trims_backlog() {
+        assert_eq!(compute_linux_audio_skip_samples(80, 48_000, 2), 0);
+        assert_eq!(compute_linux_audio_skip_samples(179, 48_000, 2), 0);
+        // 180ms standing latency trims excess (100ms) down to 80ms target, channel-aligned.
+        assert_eq!(
+            compute_linux_audio_skip_samples(180, 48_000, 2),
+            (48_000 * 100 / 1000) * 2
+        );
+        assert_eq!(
+            compute_linux_audio_skip_samples(350, 48_000, 2) % 2,
+            0
+        );
+    }
+
+    #[test]
+    fn test_linux_audio_queue_trim_preserves_format_and_drops_oldest_frames() {
+        let mut queue = std::collections::VecDeque::new();
+        for i in 0..10u8 {
+            queue.push_back(MediaData::AudioFrame(Box::new(AudioFrame {
+                data: vec![i].into(),
+                ..Default::default()
+            })));
+        }
+        // Within limit: nothing dropped.
+        assert_eq!(
+            trim_queued_audio_frames(
+                &mut queue,
+                LINUX_AUDIO_MAX_QUEUED_FRAMES,
+                LINUX_AUDIO_KEEP_QUEUED_FRAMES
+            ),
+            0
+        );
+
+        queue.push_back(MediaData::AudioFormat(AudioFormat {
+            sample_rate: 48_000,
+            channels: 2,
+            ..Default::default()
+        }));
+        for i in 10..16u8 {
+            queue.push_back(MediaData::AudioFrame(Box::new(AudioFrame {
+                data: vec![i].into(),
+                ..Default::default()
+            })));
+        }
+        // 16 frames > 12 max -> drops 12 oldest frames, keeps newest 4 + the AudioFormat.
+        let dropped = trim_queued_audio_frames(
+            &mut queue,
+            LINUX_AUDIO_MAX_QUEUED_FRAMES,
+            LINUX_AUDIO_KEEP_QUEUED_FRAMES,
+        );
+        assert_eq!(dropped, 12);
+        assert_eq!(queue.len(), 5);
+        assert!(matches!(queue.front(), Some(MediaData::AudioFormat(_))));
+        let remaining_ids: Vec<u8> = queue
+            .iter()
+            .filter_map(|m| match m {
+                MediaData::AudioFrame(f) => f.data.first().copied(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(remaining_ids, vec![12, 13, 14, 15]);
     }
 }
