@@ -66,14 +66,14 @@ pub const OPTION_REFRESH: &'static str = "refresh";
 
 mod static_refresh;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const DXGI_RECOVERY_LIMIT: usize = 3;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const DXGI_RECOVERY_WINDOW: Duration = Duration::from_secs(10);
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 const DXGI_RECOVERY_FRAME_GRACE: Duration = Duration::from_secs(2);
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 struct DxgiRecoveryState {
     attempts: usize,
     window_started: Option<Instant>,
@@ -81,7 +81,7 @@ struct DxgiRecoveryState {
     fallback_pending: bool,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl DxgiRecoveryState {
     fn new() -> Self {
         Self {
@@ -110,6 +110,13 @@ impl DxgiRecoveryState {
         Some(self.attempts)
     }
 
+    fn mark_display_change(&mut self) {
+        self.attempts = 0;
+        self.window_started = None;
+        self.restart_pending = true;
+        self.fallback_pending = false;
+    }
+
     fn take_restart_pending(&mut self) -> bool {
         std::mem::take(&mut self.restart_pending)
     }
@@ -117,6 +124,34 @@ impl DxgiRecoveryState {
     fn take_fallback_pending(&mut self) -> bool {
         std::mem::take(&mut self.fallback_pending)
     }
+}
+
+#[cfg(windows)]
+lazy_static::lazy_static! {
+    static ref LAST_DISPLAY_MODE_CHANGE: Mutex<Option<Instant>> = Default::default();
+}
+
+#[cfg(windows)]
+pub fn notify_display_mode_changed() {
+    *LAST_DISPLAY_MODE_CHANGE.lock().unwrap() = Some(Instant::now());
+}
+
+#[cfg(any(windows, test))]
+fn has_recent_display_mode_change_in(last: &mut Option<Instant>, now: Instant) -> bool {
+    let Some(ts) = *last else {
+        return false;
+    };
+    if now.saturating_duration_since(ts) < DXGI_RECOVERY_FRAME_GRACE {
+        true
+    } else {
+        *last = None;
+        false
+    }
+}
+
+#[cfg(windows)]
+fn has_recent_display_mode_change(now: Instant) -> bool {
+    has_recent_display_mode_change_in(&mut LAST_DISPLAY_MODE_CHANGE.lock().unwrap(), now)
 }
 
 type FrameFetchedNotifierSender = UnboundedSender<(i32, Option<Instant>)>;
@@ -595,7 +630,7 @@ fn get_capturer(
 }
 
 fn run(vs: VideoService) -> ResultType<()> {
-    let mut _raii = Raii::new(vs.idx, vs.sp.name());
+    let mut _raii = Raii::new(vs.idx, vs.sp.clone());
     // Wayland only support one video capturer for now. It is ok to call ensure_inited() here.
     //
     // ensure_inited() is needed because clear() may be called.
@@ -631,14 +666,14 @@ fn run(vs: VideoService) -> ResultType<()> {
     let sp = vs.sp;
     let mut c = get_capturer(vs.source, display_idx, last_portable_service_running)?;
     #[cfg(windows)]
-    // ACCESS_LOST marks the next successful capturer creation as a recovery. This timestamp is
-    // consumed once and temporarily holds off the normal WouldBlock-to-GDI fallback, giving the
-    // replacement DXGI capturer time to produce its first frame. Normal startup is unaffected.
-    let dxgi_recovery_started = dxgi_recovery_state
+    // ACCESS_LOST or a display/mode change marks the next successful capturer creation as a
+    // recovery, holding off the normal WouldBlock-to-GDI fallback while DXGI produces its first
+    // frame. Normal startup is unaffected.
+    let dxgi_recovery_grace = dxgi_recovery_state
         .lock()
         .unwrap()
         .take_restart_pending()
-        .then(Instant::now);
+        || (vs.source.is_monitor() && has_recent_display_mode_change(Instant::now()));
     #[cfg(windows)]
     if dxgi_recovery_state.lock().unwrap().take_fallback_pending() {
         c.set_gdi();
@@ -719,6 +754,10 @@ fn run(vs: VideoService) -> ResultType<()> {
     let start = time::Instant::now();
     let mut last_check_displays = time::Instant::now();
     #[cfg(windows)]
+    // Start the grace window after encoder setup so hardware encoder init does not eat into the
+    // time waiting for DXGI's first frame.
+    let dxgi_recovery_started = dxgi_recovery_grace.then(Instant::now);
+    #[cfg(windows)]
     let mut try_gdi = 1;
     #[cfg(windows)]
     log::info!("gdi: {}", c.is_gdi());
@@ -770,7 +809,10 @@ fn run(vs: VideoService) -> ResultType<()> {
             && refresh_allowed(first_frame, encoder_warmed_up, encoder.latency_free())
         {
             if vs.source.is_monitor() {
-                let _ = try_broadcast_display_changed(&sp, display_idx, &c, true);
+                if try_broadcast_display_changed(&sp, display_idx, &c, true).is_err() {
+                    #[cfg(windows)]
+                    dxgi_recovery_state.lock().unwrap().mark_display_change();
+                }
             }
             log::info!("switch to refresh");
             bail!("SWITCH");
@@ -806,6 +848,8 @@ fn run(vs: VideoService) -> ResultType<()> {
             if crate::platform::windows::desktop_changed()
                 && !crate::portable_service::client::running()
             {
+                #[cfg(feature = "vram")]
+                VRamEncoder::clear_fallback_gdi(&sp.name());
                 bail!("Desktop changed");
             }
         }
@@ -814,7 +858,11 @@ fn run(vs: VideoService) -> ResultType<()> {
             last_check_displays = now;
             // This check may be redundant, but it is better to be safe.
             // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
-            try_broadcast_display_changed(&sp, display_idx, &c, false)?;
+            if let Err(err) = try_broadcast_display_changed(&sp, display_idx, &c, false) {
+                #[cfg(windows)]
+                dxgi_recovery_state.lock().unwrap().mark_display_change();
+                return Err(err);
+            }
         }
 
         frame_controller.reset();
@@ -908,14 +956,21 @@ fn run(vs: VideoService) -> ResultType<()> {
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
-                }
-                #[cfg(windows)]
-                {
-                    #[cfg(feature = "vram")]
-                    if try_gdi == 1 && !c.is_gdi() {
-                        VRamEncoder::set_fallback_gdi(sp.name(), false);
+                    #[cfg(windows)]
+                    {
+                        #[cfg(feature = "vram")]
+                        if try_gdi > 0
+                            && !c.is_gdi()
+                            && VRamEncoder::clear_fallback_gdi(&sp.name())
+                        {
+                            log::info!(
+                                "dxgi recovered on {}, re-enabling vram encode",
+                                sp.name()
+                            );
+                            Encoder::update(scrap::codec::EncodingUpdate::Check);
+                        }
+                        try_gdi = 0;
                     }
-                    try_gdi = 0;
                 }
                 Ok(())
             }
@@ -988,18 +1043,23 @@ fn run(vs: VideoService) -> ResultType<()> {
                 )?;
             }
             Err(err) => {
+                // This check may be redundant, but it is better to be safe.
+                // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
+                if vs.source.is_monitor() {
+                    if let Err(switch_err) =
+                        try_broadcast_display_changed(&sp, display_idx, &c, true)
+                    {
+                        #[cfg(windows)]
+                        dxgi_recovery_state.lock().unwrap().mark_display_change();
+                        return Err(switch_err);
+                    }
+                }
                 #[cfg(windows)]
-                // The display-change check can restart capture before error handling below.
                 let recovery_attempt = if !c.is_gdi() && err.kind() == ConnectionReset {
                     dxgi_recovery_state.lock().unwrap().next_attempt()
                 } else {
                     None
                 };
-                // This check may be redundant, but it is better to be safe.
-                // The previous check in `sp.is_option_true(OPTION_REFRESH)` block may be enough.
-                if vs.source.is_monitor() {
-                    try_broadcast_display_changed(&sp, display_idx, &c, true)?;
-                }
 
                 #[cfg(windows)]
                 if !c.is_gdi() {
@@ -1053,6 +1113,9 @@ fn run(vs: VideoService) -> ResultType<()> {
         }
     }
 
+    #[cfg(all(windows, feature = "vram"))]
+    VRamEncoder::clear_fallback_gdi(&sp.name());
+
     Ok(())
 }
 
@@ -1060,16 +1123,21 @@ struct Raii {
     display_idx: usize,
     name: String,
     try_vram: bool,
+    #[cfg(all(windows, feature = "vram"))]
+    sp: GenericService,
 }
 
 impl Raii {
-    fn new(display_idx: usize, name: String) -> Self {
+    fn new(display_idx: usize, sp: GenericService) -> Self {
+        let name = sp.name();
         log::info!("new video service: {}", name);
         VIDEO_QOS.lock().unwrap().new_display(name.clone());
         Raii {
             display_idx,
             name,
             try_vram: true,
+            #[cfg(all(windows, feature = "vram"))]
+            sp,
         }
     }
 }
@@ -1080,6 +1148,10 @@ impl Drop for Raii {
         #[cfg(feature = "vram")]
         if self.try_vram {
             VRamEncoder::set_not_use(self.name.clone(), false);
+        }
+        #[cfg(all(windows, feature = "vram"))]
+        if !self.sp.has_subscribes() {
+            VRamEncoder::clear_fallback_gdi(&self.name);
         }
         #[cfg(all(target_os = "linux", feature = "hwcodec"))]
         if self.try_vram {
@@ -1488,6 +1560,10 @@ fn try_broadcast_display_changed(
         (cap.origin.0, cap.origin.1, cap.width, cap.height),
     ) {
         log::info!("Display {} changed", display);
+        #[cfg(windows)]
+        notify_display_mode_changed();
+        #[cfg(all(windows, feature = "vram"))]
+        VRamEncoder::clear_fallback_gdi(&sp.name());
         if let Some(msg_out) =
             make_display_changed_msg(display_idx, Some(display), VideoSource::Monitor)
         {
@@ -1668,9 +1744,13 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 
 #[cfg(test)]
 mod tests {
-    use super::refresh_allowed;
+    use super::{
+        has_recent_display_mode_change_in, refresh_allowed, DxgiRecoveryState,
+        DXGI_RECOVERY_FRAME_GRACE, DXGI_RECOVERY_LIMIT,
+    };
     #[cfg(all(target_os = "linux", feature = "hwcodec"))]
     use scrap::TraitCapturer;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn refresh_waits_for_hw_encoder_warmup() {
@@ -1683,6 +1763,53 @@ mod tests {
         assert!(refresh_allowed(false, false, true));
         // Nothing fed yet: no warm-up to lose, and a refresh can restart a stalled capturer.
         assert!(refresh_allowed(true, false, false));
+    }
+
+    #[test]
+    fn display_change_grants_dxgi_grace_without_exhausting_access_lost_limit() {
+        let mut state = DxgiRecoveryState::new();
+        assert!(!state.take_restart_pending());
+
+        for _ in 0..=DXGI_RECOVERY_LIMIT {
+            state.mark_display_change();
+            assert!(state.take_restart_pending());
+            assert!(!state.take_restart_pending());
+            assert!(!state.take_fallback_pending());
+        }
+
+        for expected in 1..=DXGI_RECOVERY_LIMIT {
+            assert_eq!(state.next_attempt(), Some(expected));
+            assert!(state.take_restart_pending());
+        }
+        assert_eq!(state.next_attempt(), None);
+        assert!(state.take_fallback_pending());
+
+        // A real display change clears any exhausted ACCESS_LOST state and grants grace.
+        assert_eq!(state.next_attempt(), None);
+        state.mark_display_change();
+        assert!(state.take_restart_pending());
+        assert!(!state.take_fallback_pending());
+        assert_eq!(state.next_attempt(), Some(1));
+    }
+
+    #[test]
+    fn recent_display_mode_change_applies_only_within_grace_window() {
+        let now = Instant::now();
+        let mut last = None;
+        assert!(!has_recent_display_mode_change_in(&mut last, now));
+
+        last = Some(now);
+        assert!(has_recent_display_mode_change_in(
+            &mut last,
+            now + DXGI_RECOVERY_FRAME_GRACE - Duration::from_millis(1)
+        ));
+        assert!(last.is_some());
+
+        assert!(!has_recent_display_mode_change_in(
+            &mut last,
+            now + DXGI_RECOVERY_FRAME_GRACE
+        ));
+        assert!(last.is_none());
     }
 
     #[test]

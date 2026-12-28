@@ -1,4 +1,4 @@
-use std::{io, mem, ptr, slice};
+use std::{io, mem, ptr, slice, time::Duration};
 pub mod gdi;
 pub use gdi::CapturerGDI;
 pub mod hdr;
@@ -50,6 +50,28 @@ enum FrameState {
     Mapped,
 }
 
+const DUPLICATE_OUTPUT_RETRY_LIMIT: usize = 20;
+const DUPLICATE_OUTPUT_RETRY_DELAY: Duration = Duration::from_millis(50);
+
+fn is_retryable_duplicate_error(hres: HRESULT) -> bool {
+    matches!(
+        hres,
+        E_ACCESSDENIED
+            | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+            | DXGI_ERROR_ACCESS_LOST
+            | DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+    )
+}
+
+fn should_recreate_dxgi_on_retry(hres: HRESULT, factory_current: bool, attempt: usize) -> bool {
+    !factory_current
+        || matches!(
+            hres,
+            DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+        )
+        || attempt % 4 == 3
+}
+
 pub struct Capturer {
     device: ComPtr<ID3D11Device>,
     display: Display,
@@ -72,9 +94,9 @@ pub struct Capturer {
 }
 
 impl Capturer {
-    pub fn new(display: Display) -> io::Result<Capturer> {
-        let mut device = ptr::null_mut();
-        let mut context = ptr::null_mut();
+    pub fn new(mut display: Display) -> io::Result<Capturer> {
+        let mut device = ComPtr(ptr::null_mut());
+        let mut context = ComPtr(ptr::null_mut());
         let mut duplication = ptr::null_mut();
         #[allow(invalid_value)]
         let mut desc = unsafe { mem::MaybeUninit::uninit().assume_init() };
@@ -85,28 +107,16 @@ impl Capturer {
         let mut res = if display.gdi {
             wrap_hresult(1)
         } else {
-            let res = wrap_hresult(unsafe {
-                D3D11CreateDevice(
-                    display.adapter.0 as *mut _,
-                    D3D_DRIVER_TYPE_UNKNOWN,
-                    ptr::null_mut(), // No software rasterizer.
-                    0,               // No device flags.
-                    ptr::null_mut(), // Feature levels.
-                    0,               // Feature levels' length.
-                    D3D11_SDK_VERSION,
-                    &mut device,
-                    ptr::null_mut(),
-                    &mut context,
-                )
-            });
-            if res.is_ok() {
-                wrap_hresult(unsafe { (*display.adapter.0).GetDesc1(&mut adapter_desc1) })
-            } else {
-                res
+            match unsafe { Self::create_d3d11_device(display.adapter.0) } {
+                Ok((new_device, new_context, new_desc)) => {
+                    device = new_device;
+                    context = new_context;
+                    adapter_desc1 = new_desc;
+                    Ok(())
+                }
+                Err(err) => Err(err),
             }
         };
-        let device = ComPtr(device);
-        let context = ComPtr(context);
 
         if res.is_err() {
             gdi_capturer = display.create_gdi();
@@ -115,47 +125,109 @@ impl Capturer {
                 res = Ok(());
             }
         } else {
-            res = wrap_hresult(unsafe {
-                let hres = Self::duplicate_output(&display, device.0, &mut duplication);
-                if hres != S_OK {
-                    gdi_capturer = display.create_gdi();
-                    println!("Fallback to GDI");
-                    if gdi_capturer.is_some() {
-                        S_OK
-                    } else {
-                        hres
+            let expected_origin = display.origin();
+            let expected_width = display.width();
+            let expected_height = display.height();
+            let mut last_hres = S_OK;
+            let mut attempts_tried = 0;
+            let mut need_recreate = false;
+
+            for attempt in 0..DUPLICATE_OUTPUT_RETRY_LIMIT {
+                let is_last = attempt + 1 == DUPLICATE_OUTPUT_RETRY_LIMIT;
+                if need_recreate {
+                    let device_name = display.name().to_vec();
+                    context = ComPtr(ptr::null_mut());
+                    device = ComPtr(ptr::null_mut());
+                    let Some(refreshed) = Self::refresh_display(&device_name) else {
+                        if is_last {
+                            break;
+                        }
+                        std::thread::sleep(DUPLICATE_OUTPUT_RETRY_DELAY);
+                        continue;
+                    };
+                    if refreshed.origin() != expected_origin
+                        || refreshed.width() != expected_width
+                        || refreshed.height() != expected_height
+                    {
+                        hbb_common::log::info!(
+                            "DXGI display geometry changed during duplication retry: {:?} {}x{} -> {:?} {}x{}",
+                            expected_origin,
+                            expected_width,
+                            expected_height,
+                            refreshed.origin(),
+                            refreshed.width(),
+                            refreshed.height()
+                        );
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            "DXGI display geometry changed during duplication retry",
+                        ));
                     }
-                } else {
-                    hres
+                    display = refreshed;
+                    match unsafe { Self::create_d3d11_device(display.adapter.0) } {
+                        Ok((new_device, new_context, new_desc)) => {
+                            device = new_device;
+                            context = new_context;
+                            adapter_desc1 = new_desc;
+                            need_recreate = false;
+                        }
+                        Err(err) => {
+                            hbb_common::log::debug!(
+                                "DXGI D3D11 device recreation failed on retry {}: {}",
+                                attempt,
+                                err
+                            );
+                            if is_last {
+                                break;
+                            }
+                            std::thread::sleep(DUPLICATE_OUTPUT_RETRY_DELAY);
+                            continue;
+                        }
+                    }
                 }
 
-                // NVFBC(NVIDIA Capture SDK) which xpra used already deprecated, https://developer.nvidia.com/capture-sdk
+                attempts_tried = attempt + 1;
+                duplication = ptr::null_mut();
+                let hres =
+                    unsafe { Self::duplicate_output(&display, device.0, &mut duplication, is_last) };
+                if hres == S_OK {
+                    if attempt > 0 {
+                        hbb_common::log::info!(
+                            "DXGI DuplicateOutput succeeded after {} retries",
+                            attempt
+                        );
+                    }
+                    last_hres = S_OK;
+                    break;
+                }
+                if !duplication.is_null() {
+                    drop(ComPtr(duplication));
+                    duplication = ptr::null_mut();
+                }
+                last_hres = hres;
+                if !is_retryable_duplicate_error(hres) || is_last {
+                    break;
+                }
+                std::thread::sleep(DUPLICATE_OUTPUT_RETRY_DELAY);
+                let factory_current = unsafe { Self::factory_is_current(&display) };
+                need_recreate = should_recreate_dxgi_on_retry(hres, factory_current, attempt);
+            }
 
-                // also try high version DXGI for better performance, e.g.
-                // https://docs.microsoft.com/zh-cn/windows/win32/direct3ddxgi/dxgi-1-2-improvements
-                // dxgi-1-6 may too high, only support win10 (2018)
-                // https://docs.microsoft.com/zh-cn/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format
-                // DXGI_FORMAT_420_OPAQUE
-                // IDXGIOutputDuplication::GetFrameDirtyRects and IDXGIOutputDuplication::GetFrameMoveRects
-                // can help us update screen incrementally
-
-                /* // not supported on my PC, try in the future
-                use winapi::shared::dxgiformat::DXGI_FORMAT_B8G8R8A8_UNORM;
-
-                let format : Vec<DXGI_FORMAT> = vec![DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_420_OPAQUE];
-                (*display.inner).DuplicateOutput1(
-                    device as *mut _,
-                    0 as UINT,
-                    2 as UINT,
-                    format.as_ptr(),
-                    &mut duplication
-                )
-                */
-
-                // if above not work, I think below should not work either, try later
-                // https://developer.nvidia.com/capture-sdk deprecated
-                // examples using directx + nvideo sdk for GPU-accelerated video encoding/decoding
-                // https://github.com/NVIDIA/video-sdk-samples
+            res = wrap_hresult(if last_hres != S_OK {
+                hbb_common::log::warn!(
+                    "DXGI DuplicateOutput failed after {} attempt(s): hr={:#x}, falling back to GDI",
+                    attempts_tried,
+                    last_hres as u32
+                );
+                gdi_capturer = display.create_gdi();
+                println!("Fallback to GDI");
+                if gdi_capturer.is_some() {
+                    S_OK
+                } else {
+                    last_hres
+                }
+            } else {
+                S_OK
             });
         }
 
@@ -191,6 +263,58 @@ impl Capturer {
         })
     }
 
+    unsafe fn create_d3d11_device(
+        adapter: *mut IDXGIAdapter1,
+    ) -> io::Result<(
+        ComPtr<ID3D11Device>,
+        ComPtr<ID3D11DeviceContext>,
+        DXGI_ADAPTER_DESC1,
+    )> {
+        let mut device = ptr::null_mut();
+        let mut context = ptr::null_mut();
+        #[allow(invalid_value)]
+        let mut adapter_desc1 = mem::MaybeUninit::uninit().assume_init();
+        wrap_hresult(D3D11CreateDevice(
+            adapter as *mut _,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            ptr::null_mut(), // No software rasterizer.
+            0,               // No device flags.
+            ptr::null_mut(), // Feature levels.
+            0,               // Feature levels' length.
+            D3D11_SDK_VERSION,
+            &mut device,
+            ptr::null_mut(),
+            &mut context,
+        ))?;
+        let device = ComPtr(device);
+        let context = ComPtr(context);
+        wrap_hresult((*adapter).GetDesc1(&mut adapter_desc1))?;
+        Ok((device, context, adapter_desc1))
+    }
+
+    unsafe fn factory_is_current(display: &Display) -> bool {
+        if display.adapter.is_null() {
+            return false;
+        }
+        let mut factory: *mut IDXGIFactory1 = ptr::null_mut();
+        let hres = (*display.adapter.0).GetParent(
+            &IID_IDXGIFactory1,
+            &mut factory as *mut *mut _ as *mut *mut _,
+        );
+        if hres != S_OK || factory.is_null() {
+            return false;
+        }
+        let factory = ComPtr(factory);
+        (*factory.0).IsCurrent() != FALSE
+    }
+
+    fn refresh_display(device_name: &[u16]) -> Option<Display> {
+        let displays = Displays::new().ok()?;
+        displays
+            .into_iter()
+            .find(|d| d.is_online() && d.width() > 0 && d.height() > 0 && d.name() == device_name)
+    }
+
     // Asks for the float desktop that HDR mode composes so it can be tone-mapped;
     // the legacy call would hand back DXGI's clipped BGRA8 conversion instead.
     // Only where IDXGIOutput6 (Windows 10 1703) exists, since that is what later
@@ -200,6 +324,7 @@ impl Capturer {
         display: &Display,
         device: *mut ID3D11Device,
         duplication: &mut *mut IDXGIOutputDuplication,
+        log_retryable_warn: bool,
     ) -> HRESULT {
         if !hdr::UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed) {
             let mut output6: *mut IDXGIOutput6 = ptr::null_mut();
@@ -220,10 +345,12 @@ impl Capturer {
                 if hres == S_OK {
                     return hres;
                 }
-                hbb_common::log::warn!(
-                    "HDR DuplicateOutput1 failed: hr={:#x}, fallback=DuplicateOutput",
-                    hres as u32
-                );
+                if log_retryable_warn || !is_retryable_duplicate_error(hres) {
+                    hbb_common::log::warn!(
+                        "HDR DuplicateOutput1 failed: hr={:#x}, fallback=DuplicateOutput",
+                        hres as u32
+                    );
+                }
             }
         }
         (*display.inner.0).DuplicateOutput(device as *mut _, duplication)
@@ -1032,7 +1159,7 @@ fn wrap_hresult(x: HRESULT) -> io::Result<()> {
     use std::io::ErrorKind::*;
     Err((match x {
         S_OK => return Ok(()),
-        DXGI_ERROR_ACCESS_LOST => ConnectionReset,
+        DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_MODE_CHANGE_IN_PROGRESS => ConnectionReset,
         DXGI_ERROR_WAIT_TIMEOUT => TimedOut,
         DXGI_ERROR_INVALID_CALL => InvalidData,
         E_ACCESSDENIED => PermissionDenied,
@@ -1054,4 +1181,51 @@ struct Rotate {
     video_processor_enum: ComPtr<ID3D11VideoProcessorEnumerator>,
     video_processor: ComPtr<ID3D11VideoProcessor>,
     texture: (ComPtr<ID3D11Texture2D>, bool),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_output_retries_only_transient_hresults() {
+        assert!(is_retryable_duplicate_error(E_ACCESSDENIED));
+        assert!(is_retryable_duplicate_error(
+            DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+        ));
+        assert!(is_retryable_duplicate_error(DXGI_ERROR_ACCESS_LOST));
+        assert!(is_retryable_duplicate_error(
+            DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
+        ));
+
+        assert!(!is_retryable_duplicate_error(S_OK));
+        assert!(!is_retryable_duplicate_error(DXGI_ERROR_UNSUPPORTED));
+        assert!(!is_retryable_duplicate_error(
+            DXGI_ERROR_SESSION_DISCONNECTED
+        ));
+        assert!(!is_retryable_duplicate_error(E_INVALIDARG));
+    }
+
+    #[test]
+    fn duplicate_output_recreates_dxgi_when_factory_stale_or_mode_changing() {
+        assert!(should_recreate_dxgi_on_retry(E_ACCESSDENIED, false, 0));
+        assert!(should_recreate_dxgi_on_retry(
+            DXGI_ERROR_ACCESS_LOST,
+            true,
+            0
+        ));
+        assert!(should_recreate_dxgi_on_retry(
+            DXGI_ERROR_MODE_CHANGE_IN_PROGRESS,
+            true,
+            0
+        ));
+        assert!(!should_recreate_dxgi_on_retry(E_ACCESSDENIED, true, 0));
+        assert!(should_recreate_dxgi_on_retry(E_ACCESSDENIED, true, 3));
+    }
+
+    #[test]
+    fn mode_change_in_progress_maps_to_connection_reset() {
+        let err = wrap_hresult(DXGI_ERROR_MODE_CHANGE_IN_PROGRESS).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionReset);
+    }
 }
