@@ -17,9 +17,9 @@ pub struct Capturer {
 
 impl Capturer {
     pub fn new(display: Display) -> io::Result<Capturer> {
-        let width = display.width();
-        let height = display.height();
         let inner = dxgi::Capturer::new(display.0)?;
+        let width = inner.width();
+        let height = inner.height();
         Ok(Capturer {
             inner,
             width,
@@ -63,6 +63,19 @@ impl TraitCapturer for Capturer {
 
     fn set_gdi(&mut self) -> bool {
         self.inner.set_gdi()
+    }
+
+    fn geometry(&self) -> Option<((i32, i32), usize, usize)> {
+        Some((self.inner.origin(), self.width, self.height))
+    }
+
+    fn try_recover_dxgi(&mut self) -> io::Result<bool> {
+        let recovered = self.inner.try_recover_dxgi()?;
+        if recovered {
+            self.width = self.inner.width();
+            self.height = self.inner.height();
+        }
+        Ok(recovered)
     }
 
     #[cfg(feature = "vram")]

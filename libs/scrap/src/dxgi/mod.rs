@@ -1,4 +1,7 @@
-use std::{io, mem, ptr, slice, time::Duration};
+use std::{
+    io, mem, ptr, slice,
+    time::{Duration, Instant},
+};
 pub mod gdi;
 pub use gdi::CapturerGDI;
 pub mod hdr;
@@ -50,8 +53,15 @@ enum FrameState {
     Mapped,
 }
 
-const DUPLICATE_OUTPUT_RETRY_LIMIT: usize = 20;
-const DUPLICATE_OUTPUT_RETRY_DELAY: Duration = Duration::from_millis(50);
+const DUPLICATE_OUTPUT_RETRY_WINDOW: Duration = Duration::from_secs(5);
+const DUPLICATE_OUTPUT_BACKOFF_MS: &[u64] = &[50, 50, 100, 100, 150, 200, 250, 300, 400, 500];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DisplayGeometry {
+    origin: (LONG, LONG),
+    width: LONG,
+    height: LONG,
+}
 
 fn is_retryable_duplicate_error(hres: HRESULT) -> bool {
     matches!(
@@ -63,13 +73,22 @@ fn is_retryable_duplicate_error(hres: HRESULT) -> bool {
     )
 }
 
-fn should_recreate_dxgi_on_retry(hres: HRESULT, factory_current: bool, attempt: usize) -> bool {
-    !factory_current
-        || matches!(
-            hres,
-            DXGI_ERROR_ACCESS_LOST | DXGI_ERROR_MODE_CHANGE_IN_PROGRESS
-        )
-        || attempt % 4 == 3
+fn duplicate_output_retry_delay(attempt: usize) -> Duration {
+    let idx = attempt.min(DUPLICATE_OUTPUT_BACKOFF_MS.len() - 1);
+    Duration::from_millis(DUPLICATE_OUTPUT_BACKOFF_MS[idx])
+}
+
+fn should_continue_duplicate_retry(hres: HRESULT, elapsed: Duration) -> bool {
+    is_retryable_duplicate_error(hres) && elapsed < DUPLICATE_OUTPUT_RETRY_WINDOW
+}
+
+fn adopt_display_geometry(current: &mut DisplayGeometry, refreshed: DisplayGeometry) -> bool {
+    if *current != refreshed {
+        *current = refreshed;
+        true
+    } else {
+        false
+    }
 }
 
 pub struct Capturer {
@@ -91,6 +110,7 @@ pub struct Capturer {
     rotate: Rotate,
     frame_state: FrameState,
     hdr: Option<hdr::HdrToSdr>,
+    last_recover_hres: Option<HRESULT>,
 }
 
 impl Capturer {
@@ -107,94 +127,98 @@ impl Capturer {
         let mut res = if display.gdi {
             wrap_hresult(1)
         } else {
-            match unsafe { Self::create_d3d11_device(display.adapter.0) } {
-                Ok((new_device, new_context, new_desc)) => {
-                    device = new_device;
-                    context = new_context;
-                    adapter_desc1 = new_desc;
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }
-        };
-
-        if res.is_err() {
-            gdi_capturer = display.create_gdi();
-            println!("Fallback to GDI");
-            if gdi_capturer.is_some() {
-                res = Ok(());
-            }
-        } else {
-            let expected_origin = display.origin();
-            let expected_width = display.width();
-            let expected_height = display.height();
+            let mut geometry = DisplayGeometry {
+                origin: display.origin(),
+                width: display.width(),
+                height: display.height(),
+            };
+            let device_name = display.name().to_vec();
+            let retry_started = Instant::now();
             let mut last_hres = S_OK;
-            let mut attempts_tried = 0;
-            let mut need_recreate = false;
+            let mut last_logged_hres: Option<(HRESULT, bool)> = None;
+            let mut attempts_tried = 0usize;
+            let mut recreated = false;
 
-            for attempt in 0..DUPLICATE_OUTPUT_RETRY_LIMIT {
-                let is_last = attempt + 1 == DUPLICATE_OUTPUT_RETRY_LIMIT;
-                if need_recreate {
-                    let device_name = display.name().to_vec();
+            loop {
+                let attempt = attempts_tried;
+                if attempt > 0 {
+                    // Release all prior DXGI/D3D11 COM objects before building a fresh factory,
+                    // keeping `display.desc` intact in case retries exhaust into temporary GDI.
                     context = ComPtr(ptr::null_mut());
                     device = ComPtr(ptr::null_mut());
+                    display.inner = ComPtr(ptr::null_mut());
+                    display.adapter = ComPtr(ptr::null_mut());
+                    recreated = true;
+
                     let Some(refreshed) = Self::refresh_display(&device_name) else {
-                        if is_last {
+                        if retry_started.elapsed() >= DUPLICATE_OUTPUT_RETRY_WINDOW {
                             break;
                         }
-                        std::thread::sleep(DUPLICATE_OUTPUT_RETRY_DELAY);
+                        std::thread::sleep(duplicate_output_retry_delay(attempt - 1));
+                        attempts_tried += 1;
                         continue;
                     };
-                    if refreshed.origin() != expected_origin
-                        || refreshed.width() != expected_width
-                        || refreshed.height() != expected_height
-                    {
+                    let refreshed_geom = DisplayGeometry {
+                        origin: refreshed.origin(),
+                        width: refreshed.width(),
+                        height: refreshed.height(),
+                    };
+                    if adopt_display_geometry(&mut geometry, refreshed_geom) {
                         hbb_common::log::info!(
-                            "DXGI display geometry changed during duplication retry: {:?} {}x{} -> {:?} {}x{}",
-                            expected_origin,
-                            expected_width,
-                            expected_height,
-                            refreshed.origin(),
-                            refreshed.width(),
-                            refreshed.height()
+                            "DXGI adopted updated display geometry during retry {}: {:?} {}x{}",
+                            attempt,
+                            geometry.origin,
+                            geometry.width,
+                            geometry.height
                         );
-                        return Err(io::Error::new(
-                            io::ErrorKind::ConnectionReset,
-                            "DXGI display geometry changed during duplication retry",
-                        ));
                     }
                     display = refreshed;
+                }
+
+                attempts_tried += 1;
+                if device.is_null() {
                     match unsafe { Self::create_d3d11_device(display.adapter.0) } {
                         Ok((new_device, new_context, new_desc)) => {
                             device = new_device;
                             context = new_context;
                             adapter_desc1 = new_desc;
-                            need_recreate = false;
                         }
-                        Err(err) => {
-                            hbb_common::log::debug!(
-                                "DXGI D3D11 device recreation failed on retry {}: {}",
-                                attempt,
-                                err
-                            );
-                            if is_last {
+                        Err(hres) => {
+                            last_hres = hres;
+                            if last_logged_hres != Some((hres, recreated)) {
+                                hbb_common::log::warn!(
+                                    "DXGI D3D11CreateDevice attempt {} failed: hr={:#x} (recreated={})",
+                                    attempts_tried,
+                                    hres as u32,
+                                    recreated
+                                );
+                                last_logged_hres = Some((hres, recreated));
+                            }
+                            if (attempt == 0 && !is_retryable_duplicate_error(hres))
+                                || retry_started.elapsed() >= DUPLICATE_OUTPUT_RETRY_WINDOW
+                            {
                                 break;
                             }
-                            std::thread::sleep(DUPLICATE_OUTPUT_RETRY_DELAY);
+                            std::thread::sleep(duplicate_output_retry_delay(attempt));
                             continue;
                         }
                     }
                 }
 
-                attempts_tried = attempt + 1;
+                let is_last = retry_started.elapsed() >= DUPLICATE_OUTPUT_RETRY_WINDOW;
                 duplication = ptr::null_mut();
                 let hres =
                     unsafe { Self::duplicate_output(&display, device.0, &mut duplication, is_last) };
                 if hres == S_OK {
                     if attempt > 0 {
                         hbb_common::log::info!(
-                            "DXGI DuplicateOutput succeeded after {} retries",
-                            attempt
+                            "DXGI DuplicateOutput succeeded on attempt {} after {} ms (recreated={}, geometry={:?} {}x{})",
+                            attempts_tried,
+                            retry_started.elapsed().as_millis(),
+                            recreated,
+                            geometry.origin,
+                            geometry.width,
+                            geometry.height
                         );
                     }
                     last_hres = S_OK;
@@ -205,30 +229,49 @@ impl Capturer {
                     duplication = ptr::null_mut();
                 }
                 last_hres = hres;
-                if !is_retryable_duplicate_error(hres) || is_last {
+                let retryable = is_retryable_duplicate_error(hres);
+                if last_logged_hres != Some((hres, recreated)) {
+                    hbb_common::log::warn!(
+                        "DXGI DuplicateOutput attempt {} failed: hr={:#x} (recreated={}, retryable={}, geometry={:?} {}x{})",
+                        attempts_tried,
+                        hres as u32,
+                        recreated,
+                        retryable,
+                        geometry.origin,
+                        geometry.width,
+                        geometry.height
+                    );
+                    last_logged_hres = Some((hres, recreated));
+                }
+                if !should_continue_duplicate_retry(hres, retry_started.elapsed()) {
                     break;
                 }
-                std::thread::sleep(DUPLICATE_OUTPUT_RETRY_DELAY);
-                let factory_current = unsafe { Self::factory_is_current(&display) };
-                need_recreate = should_recreate_dxgi_on_retry(hres, factory_current, attempt);
+                std::thread::sleep(duplicate_output_retry_delay(attempt));
             }
 
-            res = wrap_hresult(if last_hres != S_OK {
+            if last_hres != S_OK {
                 hbb_common::log::warn!(
-                    "DXGI DuplicateOutput failed after {} attempt(s): hr={:#x}, falling back to GDI",
+                    "DXGI DuplicateOutput failed after {} attempt(s) in {} ms: hr={:#x}, falling back to temporary GDI",
                     attempts_tried,
+                    retry_started.elapsed().as_millis(),
                     last_hres as u32
                 );
-                gdi_capturer = display.create_gdi();
-                println!("Fallback to GDI");
-                if gdi_capturer.is_some() {
-                    S_OK
-                } else {
-                    last_hres
-                }
+                context = ComPtr(ptr::null_mut());
+                device = ComPtr(ptr::null_mut());
+                display.inner = ComPtr(ptr::null_mut());
+                display.adapter = ComPtr(ptr::null_mut());
+                wrap_hresult(last_hres)
             } else {
-                S_OK
-            });
+                Ok(())
+            }
+        };
+
+        if res.is_err() {
+            gdi_capturer = display.create_gdi();
+            println!("Fallback to GDI");
+            if gdi_capturer.is_some() {
+                res = Ok(());
+            }
         }
 
         res?;
@@ -260,21 +303,25 @@ impl Capturer {
             rotate,
             frame_state: FrameState::Idle,
             hdr: None,
+            last_recover_hres: None,
         })
     }
 
     unsafe fn create_d3d11_device(
         adapter: *mut IDXGIAdapter1,
-    ) -> io::Result<(
-        ComPtr<ID3D11Device>,
-        ComPtr<ID3D11DeviceContext>,
-        DXGI_ADAPTER_DESC1,
-    )> {
+    ) -> Result<
+        (
+            ComPtr<ID3D11Device>,
+            ComPtr<ID3D11DeviceContext>,
+            DXGI_ADAPTER_DESC1,
+        ),
+        HRESULT,
+    > {
         let mut device = ptr::null_mut();
         let mut context = ptr::null_mut();
         #[allow(invalid_value)]
         let mut adapter_desc1 = mem::MaybeUninit::uninit().assume_init();
-        wrap_hresult(D3D11CreateDevice(
+        let hres = D3D11CreateDevice(
             adapter as *mut _,
             D3D_DRIVER_TYPE_UNKNOWN,
             ptr::null_mut(), // No software rasterizer.
@@ -285,27 +332,17 @@ impl Capturer {
             &mut device,
             ptr::null_mut(),
             &mut context,
-        ))?;
+        );
+        if hres != S_OK {
+            return Err(hres);
+        }
         let device = ComPtr(device);
         let context = ComPtr(context);
-        wrap_hresult((*adapter).GetDesc1(&mut adapter_desc1))?;
+        let desc_hres = (*adapter).GetDesc1(&mut adapter_desc1);
+        if desc_hres != S_OK {
+            return Err(desc_hres);
+        }
         Ok((device, context, adapter_desc1))
-    }
-
-    unsafe fn factory_is_current(display: &Display) -> bool {
-        if display.adapter.is_null() {
-            return false;
-        }
-        let mut factory: *mut IDXGIFactory1 = ptr::null_mut();
-        let hres = (*display.adapter.0).GetParent(
-            &IID_IDXGIFactory1,
-            &mut factory as *mut *mut _ as *mut *mut _,
-        );
-        if hres != S_OK || factory.is_null() {
-            return false;
-        }
-        let factory = ComPtr(factory);
-        (*factory.0).IsCurrent() != FALSE
     }
 
     fn refresh_display(device_name: &[u16]) -> Option<Display> {
@@ -313,6 +350,111 @@ impl Capturer {
         displays
             .into_iter()
             .find(|d| d.is_online() && d.width() > 0 && d.height() > 0 && d.name() == device_name)
+    }
+
+    pub fn origin(&self) -> (LONG, LONG) {
+        self.display.origin()
+    }
+
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    fn empty_rotations() -> Rotate {
+        Rotate {
+            video_context: ComPtr(ptr::null_mut()),
+            video_device: ComPtr(ptr::null_mut()),
+            video_processor_enum: ComPtr(ptr::null_mut()),
+            video_processor: ComPtr(ptr::null_mut()),
+            texture: (ComPtr(ptr::null_mut()), false),
+        }
+    }
+
+    pub fn try_recover_dxgi(&mut self) -> io::Result<bool> {
+        if !self.is_gdi() {
+            return Ok(false);
+        }
+        let device_name = self.display.name().to_vec();
+        if device_name.is_empty() {
+            return Ok(false);
+        }
+        let _ = self.release_frame();
+        self.hdr = None;
+        self.surface = ComPtr(ptr::null_mut());
+        self.texture = ComPtr(ptr::null_mut());
+        self.duplication = ComPtr(ptr::null_mut());
+        self.rotate = Self::empty_rotations();
+        self.context = ComPtr(ptr::null_mut());
+        self.device = ComPtr(ptr::null_mut());
+        self.display.inner = ComPtr(ptr::null_mut());
+        self.display.adapter = ComPtr(ptr::null_mut());
+
+        let Some(refreshed) = Self::refresh_display(&device_name) else {
+            return Ok(false);
+        };
+        let (new_device, new_context, new_desc) =
+            match unsafe { Self::create_d3d11_device(refreshed.adapter.0) } {
+                Ok(created) => created,
+                Err(hres) => {
+                    if self.last_recover_hres != Some(hres) {
+                        hbb_common::log::warn!(
+                            "DXGI recovery D3D11CreateDevice failed: hr={:#x} (recreated=true)",
+                            hres as u32
+                        );
+                        self.last_recover_hres = Some(hres);
+                    }
+                    return Ok(false);
+                }
+            };
+        let mut duplication = ptr::null_mut();
+        let hres =
+            unsafe { Self::duplicate_output(&refreshed, new_device.0, &mut duplication, false) };
+        if hres != S_OK {
+            if !duplication.is_null() {
+                drop(ComPtr(duplication));
+            }
+            if self.last_recover_hres != Some(hres) {
+                hbb_common::log::warn!(
+                    "DXGI recovery DuplicateOutput failed: hr={:#x} (recreated=true, geometry={:?} {}x{})",
+                    hres as u32,
+                    refreshed.origin(),
+                    refreshed.width(),
+                    refreshed.height()
+                );
+                self.last_recover_hres = Some(hres);
+            }
+            return Ok(false);
+        }
+
+        let mut desc: DXGI_OUTDUPL_DESC = unsafe { mem::zeroed() };
+        unsafe {
+            (*duplication).GetDesc(&mut desc);
+        }
+        let rotate = Self::create_rotations(new_device.0, new_context.0, &refreshed);
+        self.width = refreshed.width() as usize;
+        self.height = refreshed.height() as usize;
+        self.display = refreshed;
+        self.device = new_device;
+        self.context = new_context;
+        self.adapter_desc1 = new_desc;
+        self.duplication = ComPtr(duplication);
+        self.fastlane = desc.DesktopImageInSystemMemory == TRUE
+            && desc.ModeDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT;
+        self.rotate = rotate;
+        self.frame_state = FrameState::Idle;
+        self.last_recover_hres = None;
+        self.cancel_gdi();
+        hbb_common::log::info!(
+            "DXGI recovery DuplicateOutput succeeded (recreated=true, geometry={:?} {}x{})",
+            self.display.origin(),
+            self.width,
+            self.height
+        );
+        Ok(true)
     }
 
     // Asks for the float desktop that HDR mode composes so it can be tone-mapped;
@@ -551,6 +693,13 @@ impl Capturer {
 
     pub fn set_gdi(&mut self) -> bool {
         self.gdi_capturer = self.display.create_gdi();
+        if self.is_gdi() {
+            let _ = self.release_frame();
+            self.hdr = None;
+            self.surface = ComPtr(ptr::null_mut());
+            self.texture = ComPtr(ptr::null_mut());
+            self.duplication = ComPtr(ptr::null_mut());
+        }
         self.is_gdi()
     }
 
@@ -1207,20 +1356,44 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_output_recreates_dxgi_when_factory_stale_or_mode_changing() {
-        assert!(should_recreate_dxgi_on_retry(E_ACCESSDENIED, false, 0));
-        assert!(should_recreate_dxgi_on_retry(
-            DXGI_ERROR_ACCESS_LOST,
-            true,
-            0
+    fn duplicate_output_backoff_and_retry_window_bound_retries() {
+        assert_eq!(duplicate_output_retry_delay(0), Duration::from_millis(50));
+        assert!(duplicate_output_retry_delay(5) > duplicate_output_retry_delay(0));
+        assert_eq!(
+            duplicate_output_retry_delay(100),
+            Duration::from_millis(500)
+        );
+        assert!(should_continue_duplicate_retry(
+            E_ACCESSDENIED,
+            Duration::from_secs(2)
         ));
-        assert!(should_recreate_dxgi_on_retry(
-            DXGI_ERROR_MODE_CHANGE_IN_PROGRESS,
-            true,
-            0
+        assert!(!should_continue_duplicate_retry(
+            E_ACCESSDENIED,
+            DUPLICATE_OUTPUT_RETRY_WINDOW
         ));
-        assert!(!should_recreate_dxgi_on_retry(E_ACCESSDENIED, true, 0));
-        assert!(should_recreate_dxgi_on_retry(E_ACCESSDENIED, true, 3));
+        assert!(!should_continue_duplicate_retry(
+            DXGI_ERROR_UNSUPPORTED,
+            Duration::from_millis(0)
+        ));
+    }
+
+    #[test]
+    fn geometry_change_during_retry_adopts_new_size() {
+        let mut current = DisplayGeometry {
+            origin: (0, 0),
+            width: 3840,
+            height: 2160,
+        };
+        let same = current;
+        assert!(!adopt_display_geometry(&mut current, same));
+
+        let switched = DisplayGeometry {
+            origin: (0, 0),
+            width: 1920,
+            height: 1080,
+        };
+        assert!(adopt_display_geometry(&mut current, switched));
+        assert_eq!(current, switched);
     }
 
     #[test]
