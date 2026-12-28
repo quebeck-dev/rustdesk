@@ -227,8 +227,12 @@ jobs:
       - name: Run Rust tests (Windows)
         shell: bash
         run: |
+          SHORT_SHA=$(git rev-parse --short=9 HEAD)
+          echo "SHORT_SHA=$SHORT_SHA" >> "$GITHUB_ENV"
           FEATURES=$(python3 ./build.py --portable --flutter --skip-portable-pack --hwcodec --vram --print-features)
           cargo test --locked --release --lib --features "$FEATURES"
+          cargo test --locked --release -p scrap --features hwcodec,vram dxgi::tests
+          cargo test --locked --release -p scrap --features hwcodec,vram fallback_gdi_tests
           cargo test --locked --release -p clipboard
 
       - name: Find Runner.res
@@ -255,7 +259,7 @@ jobs:
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
           popd
           mkdir -p ./SignOutput
-          mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/rustdesk-${{ env.VERSION }}-${{ github.ref_name }}-x86_64.exe"
+          mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/rustdesk-${{ env.VERSION }}-${{ github.ref_name }}-${{ env.SHORT_SHA }}-x86_64.exe"
 
       - name: Add MSBuild to PATH
         uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
@@ -269,13 +273,13 @@ jobs:
           nuget restore msi.sln
           msbuild msi.sln -p:Configuration=Release -p:Platform=x64 /p:TargetVersion=Windows10
           $msi = Get-ChildItem ./Package/bin/*/Release/en-us/Package.msi | Select-Object -First 1
-          mv $msi.FullName "../../SignOutput/rustdesk-${{ env.VERSION }}-${{ github.ref_name }}-x86_64.msi"
+          mv $msi.FullName "../../SignOutput/rustdesk-${{ env.VERSION }}-${{ github.ref_name }}-${{ env.SHORT_SHA }}-x86_64.msi"
           sha256sum ../../SignOutput/rustdesk-*.msi
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rustdesk-windows-${{ github.ref_name }}-x86_64
+          name: rustdesk-windows-${{ github.ref_name }}-${{ env.SHORT_SHA }}-x86_64
           path: |
             ./SignOutput/rustdesk-*.exe
             ./SignOutput/rustdesk-*.msi

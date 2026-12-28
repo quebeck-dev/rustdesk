@@ -126,14 +126,75 @@ impl DxgiRecoveryState {
     }
 }
 
+#[cfg(any(windows, test))]
+const DISPLAY_MODE_SETTLE_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const DISPLAY_MODE_SETTLE_POLL: Duration = Duration::from_millis(50);
+#[cfg(windows)]
+const DXGI_GDI_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingDisplayModeChange {
+    device_name: String,
+    target: (usize, usize),
+    started: Instant,
+}
+
 #[cfg(windows)]
 lazy_static::lazy_static! {
     static ref LAST_DISPLAY_MODE_CHANGE: Mutex<Option<Instant>> = Default::default();
+    static ref PENDING_DISPLAY_MODE_CHANGE: Mutex<Option<PendingDisplayModeChange>> = Default::default();
+}
+
+#[cfg(windows)]
+pub fn begin_display_mode_change(device_name: &str, width: usize, height: usize) {
+    let now = Instant::now();
+    *LAST_DISPLAY_MODE_CHANGE.lock().unwrap() = Some(now);
+    *PENDING_DISPLAY_MODE_CHANGE.lock().unwrap() = Some(PendingDisplayModeChange {
+        device_name: device_name.to_owned(),
+        target: (width, height),
+        started: now,
+    });
+}
+
+#[cfg(windows)]
+pub fn cancel_display_mode_change(device_name: &str) {
+    let mut pending = PENDING_DISPLAY_MODE_CHANGE.lock().unwrap();
+    if pending
+        .as_ref()
+        .map(|p| p.device_name == device_name)
+        .unwrap_or(false)
+    {
+        *pending = None;
+    }
 }
 
 #[cfg(windows)]
 pub fn notify_display_mode_changed() {
     *LAST_DISPLAY_MODE_CHANGE.lock().unwrap() = Some(Instant::now());
+}
+
+#[cfg(any(windows, test))]
+fn pending_display_mode_needs_wait(
+    pending: &mut Option<PendingDisplayModeChange>,
+    device_name: &str,
+    current_size: (usize, usize),
+    now: Instant,
+) -> Option<(usize, usize)> {
+    let p = pending.as_ref()?;
+    if now.saturating_duration_since(p.started) >= DISPLAY_MODE_SETTLE_TIMEOUT {
+        *pending = None;
+        return None;
+    }
+    if p.device_name != device_name {
+        return None;
+    }
+    if current_size == p.target {
+        *pending = None;
+        return None;
+    }
+    Some(p.target)
 }
 
 #[cfg(any(windows, test))]
@@ -495,17 +556,70 @@ fn get_capturer_monitor(
         }
     }
 
-    let mut displays = Display::all()?;
-    let ndisplay = displays.len();
-    if ndisplay <= current {
-        bail!(
-            "Failed to get display {}, displays len: {}",
-            current,
-            ndisplay
-        );
-    }
+    #[cfg(not(windows))]
+    let (ndisplay, display) = {
+        let mut displays = Display::all()?;
+        let ndisplay = displays.len();
+        if ndisplay <= current {
+            bail!(
+                "Failed to get display {}, displays len: {}",
+                current,
+                ndisplay
+            );
+        }
+        (ndisplay, displays.remove(current))
+    };
 
-    let display = displays.remove(current);
+    #[cfg(windows)]
+    let (ndisplay, display) = {
+        let mut waited_for_mode = false;
+        loop {
+            let mut displays = Display::all()?;
+            let ndisplay = displays.len();
+            if ndisplay <= current {
+                bail!(
+                    "Failed to get display {}, displays len: {}",
+                    current,
+                    ndisplay
+                );
+            }
+            let display = displays.remove(current);
+            let name = display.name();
+            let current_size = (display.width(), display.height());
+            if let Some(target) = pending_display_mode_needs_wait(
+                &mut PENDING_DISPLAY_MODE_CHANGE.lock().unwrap(),
+                &name,
+                current_size,
+                Instant::now(),
+            ) {
+                if !waited_for_mode {
+                    log::info!(
+                        "Waiting for in-flight mode change on {} ({}x{} -> {}x{}) before creating capturer",
+                        name,
+                        current_size.0,
+                        current_size.1,
+                        target.0,
+                        target.1
+                    );
+                    waited_for_mode = true;
+                }
+                drop(display);
+                drop(displays);
+                std::thread::sleep(DISPLAY_MODE_SETTLE_POLL);
+                continue;
+            }
+            if waited_for_mode {
+                log::info!(
+                    "In-flight mode change settled on {} at {}x{}",
+                    name,
+                    current_size.0,
+                    current_size.1
+                );
+                crate::display_service::check_displays_changed().ok();
+            }
+            break (ndisplay, display);
+        }
+    };
 
     #[cfg(target_os = "linux")]
     if let Display::X11(inner) = &display {
@@ -566,6 +680,24 @@ fn get_capturer_monitor(
         current,
         portable_service_running,
     )?;
+    #[cfg(windows)]
+    let (origin, width, height) = match capturer.geometry() {
+        Some(adopted) if adopted != (origin, width, height) => {
+            log::info!(
+                "Capturer adopted updated display geometry on {}: {:?} {}x{} -> {:?} {}x{}",
+                name,
+                origin,
+                width,
+                height,
+                adopted.0,
+                adopted.1,
+                adopted.2
+            );
+            crate::display_service::check_displays_changed().ok();
+            adopted
+        }
+        _ => (origin, width, height),
+    };
     Ok(CapturerInfo {
         origin,
         width,
@@ -756,11 +888,27 @@ fn run(vs: VideoService) -> ResultType<()> {
     #[cfg(windows)]
     // Start the grace window after encoder setup so hardware encoder init does not eat into the
     // time waiting for DXGI's first frame.
-    let dxgi_recovery_started = dxgi_recovery_grace.then(Instant::now);
+    let mut dxgi_recovery_started = dxgi_recovery_grace.then(Instant::now);
+    #[cfg(windows)]
+    let mut last_dxgi_retry = Instant::now();
+    #[cfg(windows)]
+    let mut dxgi_recovered_from_gdi = false;
     #[cfg(windows)]
     let mut try_gdi = 1;
     #[cfg(windows)]
     log::info!("gdi: {}", c.is_gdi());
+    #[cfg(windows)]
+    if c.is_gdi()
+        && vs.source.is_monitor()
+        && !last_portable_service_running
+        && scrap::codec::enable_directx_capture()
+    {
+        log::info!(
+            "temporary gdi fallback active on {}, will retry dxgi every {}s",
+            sp.name(),
+            DXGI_GDI_RETRY_INTERVAL.as_secs()
+        );
+    }
     #[cfg(windows)]
     start_uac_elevation_check();
 
@@ -864,6 +1012,51 @@ fn run(vs: VideoService) -> ResultType<()> {
                 return Err(err);
             }
         }
+        #[cfg(windows)]
+        if c.is_gdi()
+            && vs.source.is_monitor()
+            && !last_portable_service_running
+            && scrap::codec::enable_directx_capture()
+            && last_dxgi_retry.elapsed() >= DXGI_GDI_RETRY_INTERVAL
+        {
+            last_dxgi_retry = Instant::now();
+            match c.try_recover_dxgi() {
+                Ok(true) => {
+                    log::info!(
+                        "dxgi duplication reopened on {} from temporary gdi, waiting for first frame",
+                        sp.name()
+                    );
+                    if let Some(new_geom) = c.geometry() {
+                        if new_geom != (c.origin, c.width, c.height) {
+                            log::info!(
+                                "dxgi recovery geometry changed on {}: {:?} {}x{} -> {:?} {}x{}, switching",
+                                sp.name(),
+                                c.origin,
+                                c.width,
+                                c.height,
+                                new_geom.0,
+                                new_geom.1,
+                                new_geom.2
+                            );
+                            #[cfg(feature = "vram")]
+                            {
+                                VRamEncoder::clear_fallback_gdi(&sp.name());
+                                VRamEncoder::set_not_use(sp.name(), false);
+                            }
+                            dxgi_recovery_state.lock().unwrap().mark_display_change();
+                            bail!("SWITCH");
+                        }
+                    }
+                    dxgi_recovered_from_gdi = true;
+                    try_gdi = 1;
+                    dxgi_recovery_started = Some(Instant::now());
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    log::debug!("dxgi periodic recovery error on {}: {:?}", sp.name(), err);
+                }
+            }
+        }
 
         frame_controller.reset();
 
@@ -958,16 +1151,38 @@ fn run(vs: VideoService) -> ResultType<()> {
                     send_counter += 1;
                     #[cfg(windows)]
                     {
-                        #[cfg(feature = "vram")]
-                        if try_gdi > 0
-                            && !c.is_gdi()
-                            && VRamEncoder::clear_fallback_gdi(&sp.name())
-                        {
-                            log::info!(
-                                "dxgi recovered on {}, re-enabling vram encode",
-                                sp.name()
-                            );
-                            Encoder::update(scrap::codec::EncodingUpdate::Check);
+                        if try_gdi > 0 && !c.is_gdi() {
+                            #[cfg(feature = "vram")]
+                            let cleared_fallback = VRamEncoder::clear_fallback_gdi(&sp.name());
+                            #[cfg(not(feature = "vram"))]
+                            let cleared_fallback = false;
+                            if dxgi_recovered_from_gdi {
+                                #[cfg(feature = "vram")]
+                                VRamEncoder::set_not_use(sp.name(), false);
+                            }
+                            if cleared_fallback || dxgi_recovered_from_gdi {
+                                #[cfg(feature = "vram")]
+                                {
+                                    Encoder::update(scrap::codec::EncodingUpdate::Check);
+                                    if vs.source == VideoSource::Monitor
+                                        && !last_portable_service_running
+                                        && !encoder.input_texture()
+                                        && VRamEncoder::try_get(&c.device(), codec_format).is_some()
+                                    {
+                                        log::info!(
+                                            "dxgi recovered on {}, clearing gdi fallback and re-enabling vram encode",
+                                            sp.name()
+                                        );
+                                        dxgi_recovery_state.lock().unwrap().mark_display_change();
+                                        bail!("SWITCH");
+                                    }
+                                }
+                                log::info!(
+                                    "dxgi recovered on {}, continuing with active encoder",
+                                    sp.name()
+                                );
+                            }
+                            dxgi_recovered_from_gdi = false;
                         }
                         try_gdi = 0;
                     }
@@ -988,7 +1203,9 @@ fn run(vs: VideoService) -> ResultType<()> {
                         if try_gdi > 3 {
                             c.set_gdi();
                             try_gdi = 0;
-                            log::info!("No image, fall back to gdi");
+                            dxgi_recovered_from_gdi = false;
+                            last_dxgi_retry = Instant::now();
+                            log::info!("No image, fall back to temporary gdi");
                         }
                         try_gdi += 1;
                     }
@@ -1055,6 +1272,19 @@ fn run(vs: VideoService) -> ResultType<()> {
                     }
                 }
                 #[cfg(windows)]
+                if !c.is_gdi() && dxgi_recovered_from_gdi {
+                    c.set_gdi();
+                    dxgi_recovered_from_gdi = false;
+                    try_gdi = 0;
+                    last_dxgi_retry = Instant::now();
+                    log::info!(
+                        "dxgi recovery probe error on {}, stay on temporary gdi: {:?}",
+                        sp.name(),
+                        err
+                    );
+                    continue;
+                }
+                #[cfg(windows)]
                 let recovery_attempt = if !c.is_gdi() && err.kind() == ConnectionReset {
                     dxgi_recovery_state.lock().unwrap().next_attempt()
                 } else {
@@ -1071,13 +1301,14 @@ fn run(vs: VideoService) -> ResultType<()> {
                             bail!("SWITCH");
                         }
                         log::warn!(
-                            "dxgi access lost after {DXGI_RECOVERY_LIMIT} restarts in {} seconds, fall back to gdi: {err:?}",
+                            "dxgi access lost after {DXGI_RECOVERY_LIMIT} restarts in {} seconds, fall back to temporary gdi: {err:?}",
                             DXGI_RECOVERY_WINDOW.as_secs()
                         );
                         dxgi_recovery_state.lock().unwrap().take_fallback_pending();
                     }
                     c.set_gdi();
-                    log::info!("dxgi error, fall back to gdi: {:?}", err);
+                    last_dxgi_retry = Instant::now();
+                    log::info!("dxgi error, fall back to temporary gdi: {:?}", err);
                     continue;
                 }
                 return Err(err.into());
@@ -1745,7 +1976,8 @@ fn handle_screenshot(screenshot: Screenshot, msg: String, w: usize, h: usize, da
 #[cfg(test)]
 mod tests {
     use super::{
-        has_recent_display_mode_change_in, refresh_allowed, DxgiRecoveryState,
+        has_recent_display_mode_change_in, pending_display_mode_needs_wait, refresh_allowed,
+        DxgiRecoveryState, PendingDisplayModeChange, DISPLAY_MODE_SETTLE_TIMEOUT,
         DXGI_RECOVERY_FRAME_GRACE, DXGI_RECOVERY_LIMIT,
     };
     #[cfg(all(target_os = "linux", feature = "hwcodec"))]
@@ -1810,6 +2042,64 @@ mod tests {
             now + DXGI_RECOVERY_FRAME_GRACE
         ));
         assert!(last.is_none());
+    }
+
+    #[test]
+    fn pending_display_mode_waits_until_target_or_timeout() {
+        let now = Instant::now();
+        let mut pending = Some(PendingDisplayModeChange {
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            target: (1920, 1080),
+            started: now,
+        });
+
+        // Unrelated display does not wait.
+        assert_eq!(
+            pending_display_mode_needs_wait(&mut pending, r"\\.\DISPLAY2", (3840, 2160), now),
+            None
+        );
+        assert!(pending.is_some());
+
+        // Matching display at old resolution waits for the target resolution.
+        assert_eq!(
+            pending_display_mode_needs_wait(
+                &mut pending,
+                r"\\.\DISPLAY1",
+                (3840, 2160),
+                now + Duration::from_millis(200)
+            ),
+            Some((1920, 1080))
+        );
+        assert!(pending.is_some());
+
+        // Reaching target resolution clears the pending marker.
+        assert_eq!(
+            pending_display_mode_needs_wait(
+                &mut pending,
+                r"\\.\DISPLAY1",
+                (1920, 1080),
+                now + Duration::from_millis(250)
+            ),
+            None
+        );
+        assert!(pending.is_none());
+
+        // Timeout clears a pending change that never lands.
+        pending = Some(PendingDisplayModeChange {
+            device_name: r"\\.\DISPLAY1".to_owned(),
+            target: (1920, 1080),
+            started: now,
+        });
+        assert_eq!(
+            pending_display_mode_needs_wait(
+                &mut pending,
+                r"\\.\DISPLAY1",
+                (3840, 2160),
+                now + DISPLAY_MODE_SETTLE_TIMEOUT
+            ),
+            None
+        );
+        assert!(pending.is_none());
     }
 
     #[test]
