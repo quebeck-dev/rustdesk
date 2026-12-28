@@ -3195,6 +3195,7 @@ pub(super) fn change_resolution_directly(
                 io::Error::last_os_error()
             );
         }
+        crate::video_service::notify_display_mode_changed();
         Ok(())
     }
 }

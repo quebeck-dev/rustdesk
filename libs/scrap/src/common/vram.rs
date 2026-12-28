@@ -309,6 +309,13 @@ impl VRamEncoder {
                 .remove(&video_service_name);
         }
     }
+
+    pub fn clear_fallback_gdi(video_service_name: &str) -> bool {
+        FALLBACK_GDI_DISPLAYS
+            .lock()
+            .unwrap()
+            .remove(video_service_name)
+    }
 }
 
 pub struct VRamDecoder {
@@ -405,4 +412,20 @@ pub(crate) fn check_available_vram() -> (Vec<FeatureContext>, Vec<DecodeContext>
         decoders,
         available.serialize().unwrap_or_default(),
     )
+}
+
+#[cfg(test)]
+mod fallback_gdi_tests {
+    use super::VRamEncoder;
+
+    #[test]
+    fn clear_fallback_gdi_removes_only_matching_display() {
+        let name = "monitor_clear_fallback_gdi_test";
+        VRamEncoder::clear_fallback_gdi(name);
+        assert!(!VRamEncoder::clear_fallback_gdi(name));
+
+        VRamEncoder::set_fallback_gdi(name.to_owned(), true);
+        assert!(VRamEncoder::clear_fallback_gdi(name));
+        assert!(!VRamEncoder::clear_fallback_gdi(name));
+    }
 }
