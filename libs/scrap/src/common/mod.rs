@@ -138,6 +138,14 @@ pub trait TraitCapturer {
     fn is_gdi(&self) -> bool;
     #[cfg(windows)]
     fn set_gdi(&mut self) -> bool;
+    #[cfg(windows)]
+    fn geometry(&self) -> Option<((i32, i32), usize, usize)> {
+        None
+    }
+    #[cfg(windows)]
+    fn try_recover_dxgi(&mut self) -> std::io::Result<bool> {
+        Ok(false)
+    }
 
     #[cfg(any(feature = "vram", all(target_os = "linux", feature = "hwcodec")))]
     fn device(&self) -> AdapterDevice {

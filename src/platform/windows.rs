@@ -3175,6 +3175,7 @@ pub(super) fn change_resolution_directly(
     height: usize,
 ) -> ResultType<()> {
     let device_name = str_to_device_name(name);
+    crate::video_service::begin_display_mode_change(name, width, height);
     unsafe {
         let mut dm: DEVMODEW = std::mem::zeroed();
         dm.dmSize = std::mem::size_of::<DEVMODEW>() as _;
@@ -3189,6 +3190,7 @@ pub(super) fn change_resolution_directly(
             NULL,
         );
         if res != DISP_CHANGE_SUCCESSFUL {
+            crate::video_service::cancel_display_mode_change(name);
             bail!(
                 "ChangeDisplaySettingsExW failed, res={}, error {}",
                 res,
